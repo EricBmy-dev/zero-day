@@ -128,6 +128,24 @@ def load_suspects(fuzzer_path, reasoner_path, source_dir=DEFAULT_SOURCE):
     return suspects
 
 
+def _origin_label(suspected_by):
+    """Étiquette courte, lisible dans un terminal ou une carte du dashboard,
+    résumant QUI a produit cette cible de test. Distingue explicitement
+    « B a résolu une ligne en route » (la nouveauté) de la simple
+    corroboration par type, et du fuzzer."""
+    has_route_link = any(s.startswith("reasoner (L") for s in suspected_by)
+    labels = []
+    if "fuzzer" in suspected_by:
+        labels.append("A")
+    if has_route_link:
+        labels.append("B→route")
+    elif "reasoner (corroboration par type)" in suspected_by:
+        labels.append("B (corroboration)")
+    if not labels:
+        labels.append("?")
+    return " + ".join(labels)
+
+
 # ---------------------------------------------------------------------------
 # Étape 2 : les sondes de preuve, une par type de faille
 # ---------------------------------------------------------------------------
@@ -292,13 +310,15 @@ class Validator:
 
         for (method, path, param, vtype), s in suspects.items():
             probe = PROBES[vtype]
-            self._log(f"\n=== Validation : {method} {path} :: {param} ({vtype}) ===")
+            origin = _origin_label(s["suspected_by"])
+            self._log(f"\n=== Validation : {method} {path} :: {param} ({vtype}) [origine: {origin}] ===")
             verdict, reasoning, proof = probe(self.session, self.base_url, method, path, param)
             self._record(f"{method} {path} (param={param})", vtype,
                         s["suspected_by"], verdict, reasoning, proof)
 
         # Contrôle systématique, qu'A ou B l'aient suspecté ou non.
-        self._log("\n=== Contrôle systématique : frontières d'authentification (/account) ===")
+        self._log("\n=== Contrôle systématique : frontières d'authentification (/account) "
+                  "[origine: C (contrôle systématique)] ===")
         verdict, reasoning, proof = probe_broken_auth(self.base_url)
         self._record("GET /account (cookie: uid)", "broken-auth",
                     {"validateur (contrôle systématique)"}, verdict, reasoning, proof)

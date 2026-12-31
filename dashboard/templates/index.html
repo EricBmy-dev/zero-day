@@ -175,6 +175,12 @@
   .badge.fuzzer { background: #fdf0d5; color: #b4690e; }
   .badge.reasoner { background: #e4e5fd; color: #4c50e0; }
   .badge.validator { background: #fbdfe0; color: #c22a30; }
+  .origin-tag {
+    display: inline-flex; align-items: center; padding: .08rem .4rem;
+    border-radius: 5px; font-size: .64rem; font-weight: 700;
+    background: var(--page); color: var(--text-faint); border: 1px solid var(--border);
+    font-family: 'JetBrains Mono', monospace;
+  }
 
   .empty-hint { color: var(--text-faint); font-size: .85rem; padding: 3rem 1rem; text-align: center; }
   .empty-hint .big { font-size: 1.8rem; display: block; margin-bottom: .5rem; }
@@ -289,7 +295,13 @@ function renderEvent(ev) {
   addTerminalLine(ev);
 
   if (ev.level === 'section') {
-    addPlainCard('section', `${stageBadge(ev.stage)} ${escapeHtml(ev.text.replace(/={2,}/g, '').trim())}`);
+    const label = ev.target
+      ? escapeHtml(ev.target)
+      : escapeHtml(ev.text.replace(/={2,}/g, '').trim());
+    const origin = ev.origin
+      ? ` <span class="origin-tag" title="qui a produit cette cible de test">${escapeHtml(ev.origin)}</span>`
+      : '';
+    addPlainCard('section', `${stageBadge(ev.stage)} ${label}${origin}`);
   } else if (ev.level === 'suspect') {
     countSuspect++; statSuspectN.textContent = countSuspect;
     addCollapsibleCard('suspect',

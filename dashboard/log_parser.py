@@ -40,7 +40,8 @@ _PATTERNS = {
          "done"),
     ],
     "validator": [
-        (re.compile(r"^=== (Validation|Contrôle systématique) ?: ?(?P<target>.*) ===$"),
+        (re.compile(r"^=== (Validation|Contrôle systématique) ?: ?(?P<target>.*?)"
+                    r"(?: \[origine: (?P<origin>.+?)\])? ===$"),
          "section"),
         (re.compile(r"^\s*(?P<icon>🔴|⚪|❓) (?P<verdict>FAILLE CONFIRMÉE|FAUX POSITIF|"
                     r"NON TESTABLE) : (?P<reasoning>.+)$"),

@@ -23,13 +23,20 @@ class OllamaError(RuntimeError):
 
 class OllamaClient:
     def __init__(self, model="codellama", host="http://localhost:11434",
-                 temperature=0.1, num_ctx=8192, num_predict=1024, timeout=600,
-                 max_retries=1):
-        # temperature basse = réponses plus déterministes (on veut de la rigueur,
-        # pas de la créativité, pour un audit de sécurité).
+                 temperature=0.0, num_ctx=8192, num_predict=1024, timeout=600,
+                 max_retries=1, seed=1337, repeat_penalty=1.3):
+        # temperature 0 + seed fixe = réponses REPRODUCTIBLES : le même code
+        # analysé deux fois donne le même verdict, au lieu de « trouvé au run
+        # 1, raté au run 2 » (variance observée en pratique sur target3). On
+        # veut de la rigueur d'audit, pas de la créativité.
         self.model = model
         self.host = host.rstrip("/")
         self.temperature = temperature
+        self.seed = seed
+        # repeat_penalty > 1 décourage le modèle de boucler sur les mêmes
+        # tokens — c'est ce bouclage qui faisait planter Ollama avec
+        # « prediction aborted, token repeat limit reached » (vu sur target3).
+        self.repeat_penalty = repeat_penalty
         self.num_ctx = num_ctx          # taille de la fenêtre de contexte (en tokens)
         self.num_predict = num_predict  # longueur MAX de la réponse (en tokens)
         # Sans cette limite, un petit modèle qui "boucle" en essayant de
@@ -84,6 +91,8 @@ class OllamaClient:
             "stream": False,
             "options": {
                 "temperature": self.temperature,
+                "seed": self.seed,
+                "repeat_penalty": self.repeat_penalty,
                 "num_ctx": self.num_ctx,
                 "num_predict": self.num_predict,
             },

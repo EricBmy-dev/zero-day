@@ -25,6 +25,7 @@ import argparse
 import difflib
 import json
 import os
+import re
 from dataclasses import dataclass, asdict, field
 import time
 
@@ -225,6 +226,18 @@ concaténation) et sont donc faciles à rater en lisant vite :
      SANS vérification de signature ni de session serveur ?
      -> signale "broken-auth", même si le code est bien écrit.
 
+Motifs SÛRS — ne les signale PAS (sinon tu produis de faux positifs) :
+  - Requête SQL PARAMÉTRÉE : la requête contient un placeholder (`?`, `$1`,
+    `:nom`, `%s` passé en argument séparé) et la valeur utilisateur est passée
+    À PART, SANS être concaténée dans la chaîne. C'est la bonne pratique, c'est
+    SÛR. Exemple sûr : `db.prepare("SELECT * FROM t WHERE id = ?").get(userId)`
+    ou `cur.execute("... WHERE id = %s", (user_id,))`. Une SQLi n'existe QUE si
+    la valeur est COLLÉE dans la chaîne (concaténation `+`, f-string `f"...{x}"`,
+    template literal `` `...${{x}}...` ``, `.format(...)`, `% ...`).
+    Ne confonds pas « la variable vient de l'utilisateur » (vrai mais sans
+    danger si paramétrée) avec « la variable est concaténée dans le SQL » (le
+    vrai danger). En cas de doute sur une requête paramétrée : ne signale pas.
+
 Deux exemples de ce genre de faille SANS syntaxe suspecte, avec la réponse
 attendue (dans un autre fichier que celui ci-dessous, juste pour montrer le
 principe) :
@@ -286,6 +299,27 @@ def snippet_matches(source_line, snippet):
     return ratio >= 0.5
 
 
+# Signes qu'une ligne construit une requête SQL de façon DANGEREUSE
+# (concaténation de chaîne, f-string, template literal, %-formatting, .format) :
+_SQL_DANGER_RE = re.compile(r"""\+|\bf["']|\$\{|\.format\(|%\s*[\(a-zA-Z_0-9"']""")
+# Placeholders d'une requête PARAMÉTRÉE (sûre) : ? , $1 , :nom
+_SQL_PLACEHOLDER_RE = re.compile(r"\?|\$\d|:\w+")
+
+
+def sql_is_parameterized(source_line):
+    """True si la ligne ressemble à une requête SQL PARAMÉTRÉE sûre : un
+    placeholder (?, $1, :nom) ET aucun signe de construction dangereuse de la
+    chaîne (concaténation, f-string, template literal, %-formatting).
+
+    C'est le motif exact du faux positif observé sur target3 :
+    `db.prepare("... WHERE id = ?").get(req.params.id)` — B l'avait signalé
+    SQLi à 100 %, alors que le `?` paramétré est sûr. Ce garde-fou DÉTERMINISTE
+    (il ne dépend pas du modèle) rabaisse ces alertes au lieu de les afficher
+    comme critiques."""
+    return bool(_SQL_PLACEHOLDER_RE.search(source_line)) and \
+        not _SQL_DANGER_RE.search(source_line)
+
+
 def verify_findings(raw_findings, file_lines, rel_path, model_name):
     """Transforme les trouvailles brutes du modèle en CodeFinding vérifiés.
 
@@ -316,11 +350,21 @@ def verify_findings(raw_findings, file_lines, rel_path, model_name):
 
         vtype = str(item.get("type", "unknown")).strip()
         confidence = float(item.get("confidence", 0.5) or 0.5)
+        reasoning = str(item.get("reasoning", ""))[:500]
         if not exists:
             confidence *= 0.5          # ligne inexistante : forte suspicion
         elif not match:
             confidence *= 0.4          # ligne réelle mais snippet qui ne colle
                                         # pas : hallucination d'association
+        # Garde-fou DÉTERMINISTE contre les faux positifs SQLi : si B crie
+        # « SQLi ! » sur une ligne pourtant PARAMÉTRÉE (placeholder, aucune
+        # concaténation), on rabaisse fortement — c'est sûr. Observé sur
+        # target3 : B notait une requête `WHERE id = ?` à 100 % de confiance.
+        if vtype == "sqli" and exists and sql_is_parameterized(source_line):
+            confidence = min(confidence, 0.15)
+            reasoning = ("[garde-fou : requête paramétrée (placeholder, pas de "
+                         "concaténation) — très probablement un FAUX POSITIF] "
+                         + reasoning)
         if vtype not in known_types:
             vtype = "unknown"
 
@@ -330,7 +374,7 @@ def verify_findings(raw_findings, file_lines, rel_path, model_name):
             type=vtype,
             snippet=snippet,
             source_line=source_line,
-            reasoning=str(item.get("reasoning", ""))[:500],
+            reasoning=reasoning,
             confidence=round(min(max(confidence, 0.0), 1.0), 2),
             verified=exists,
             snippet_match=match,
@@ -489,6 +533,29 @@ def self_test():
     assert verified[2].verified is True and verified[2].snippet_match is False
     assert verified[2].confidence < 0.9       # confiance réduite car snippet incohérent
     assert len(dedupe(verified + verified)) == len(verified)
+
+    # 2bis. garde-fou faux positif SQLi : une requête PARAMÉTRÉE (placeholder,
+    #       pas de concaténation) signalée "sqli" par le modèle doit voir sa
+    #       confiance chuter, PENDANT qu'une vraie concaténation garde la
+    #       sienne. C'est le faux positif à 100 % observé sur target3.
+    safe_src = ['def view(id):',
+                '    return db.prepare("SELECT * FROM notes WHERE id = ?").get(id)']
+    fp = verify_findings(
+        [{"line": 2, "type": "sqli",
+          "snippet": 'return db.prepare("SELECT * FROM notes WHERE id = ?").get(id)',
+          "reasoning": "id vient de l'utilisateur", "confidence": 1.0}],
+        safe_src, "safe.py", "fake-model")
+    assert fp[0].confidence <= 0.15, (
+        "une requête paramétrée signalée sqli doit être rabaissée "
+        f"(obtenu {fp[0].confidence})")
+    # contrôle négatif : la vraie SQLi par concaténation (verified[0]) garde
+    # une confiance élevée — le garde-fou ne doit PAS l'abaisser.
+    assert verified[0].confidence >= 0.8, "la vraie SQLi concaténée ne doit PAS être rabaissée"
+    assert sql_is_parameterized('WHERE id = ?') is True
+    assert sql_is_parameterized('"... \'%" + q + "%\'"') is False      # concaténation
+    assert sql_is_parameterized('f"... WHERE x = {x}"') is False       # f-string
+    assert sql_is_parameterized('`... WHERE x = \'${x}\'`') is False   # template literal
+    print("  [✓] garde-fou SQLi : requête paramétrée rabaissée, concaténation préservée")
 
     # 3. découpage par fonction (.py) : deux fonctions distinctes ne doivent
     #    JAMAIS finir diluées dans le même bloc, même proches en lignes —

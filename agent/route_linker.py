@@ -60,6 +60,15 @@ class RouteInfo:
         self.templates = set()          # noms de templates rendus par cette route
         self.params = set()             # {(source, nom)} ex: {("form", "username")}
         self.identity_sources = set()   # {(source, nom)} ex: {("cookies", "uid")}
+        # Handler défini dans un AUTRE fichier (pattern des vraies applis, ex:
+        # Juice Shop : `import {login} from './routes/login'` puis
+        # `app.post('/rest/user/login', login())`). handler_import est le
+        # chemin brut importé ('./routes/login'), résolu en handler_file (chemin
+        # relatif réel) par build_route_index. handler_member est le nom de la
+        # fonction exportée utilisée comme handler, quand il est connu.
+        self.handler_import = None
+        self.handler_member = None
+        self.handler_file = None
 
     def __repr__(self):
         return f"<Route {sorted(self.methods)} {self.path} @{self.file}:{self.start_line}>"
@@ -165,6 +174,108 @@ def _node_text(node, data):
     return data[node.start_byte:node.end_byte].decode("utf-8", errors="replace")
 
 
+# import { login, foo as bar } from './routes/x'  |  import passkey from './routes/p'
+# import * as verify from './lib/insecurity'       |  const u = require('./routes/u')
+_IMPORT_NAMED_RE = re.compile(
+    r"import\s+(?:[\w*]+\s*,\s*)?\{([^}]*)\}\s*from\s*['\"]([^'\"]+)['\"]")
+_IMPORT_DEFAULT_RE = re.compile(
+    r"import\s+(?:\*\s+as\s+)?(\w+)\s+from\s*['\"]([^'\"]+)['\"]")
+_REQUIRE_RE = re.compile(
+    r"(?:const|let|var)\s+(\w+)\s*=\s*require\(\s*['\"]([^'\"]+)['\"]\s*\)")
+
+
+def _parse_imports(text):
+    """Associe chaque nom LOCAL importé au chemin de module brut importé.
+    Ex: `import { login } from './routes/login'` -> {'login': './routes/login'}.
+    Gère les imports nommés (avec alias `as`), par défaut, `* as ns`, et
+    `require(...)`. Ne résout PAS encore vers un fichier réel (build_route_index
+    le fait, car lui seul connaît l'arborescence)."""
+    mapping = {}
+    for names, mod in _IMPORT_NAMED_RE.findall(text):
+        for part in names.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            local = part.split(" as ")[-1].strip() if " as " in part else part
+            mapping[local] = mod
+    for local, mod in _IMPORT_DEFAULT_RE.findall(text):
+        mapping.setdefault(local, mod)
+    for local, mod in _REQUIRE_RE.findall(text):
+        mapping.setdefault(local, mod)
+    return mapping
+
+
+def _express_paths(args_node, data):
+    """Chemins (chaînes) du 1er argument d'un app.METHOD(...) : une chaîne
+    littérale, ou un tableau de chaînes littérales. Ignore un template string
+    DYNAMIQUE (`${...}`) : ce n'est pas un chemin requêtable en l'état."""
+    paths = []
+    for c in args_node.children:
+        if c.type == "string":
+            paths.append(_node_text(c, data).strip("`'\""))
+            break
+        if c.type == "template_string":
+            raw = _node_text(c, data)
+            if "${" not in raw:                       # template sans interpolation = littéral
+                paths.append(raw.strip("`'\""))
+            break                                     # template dynamique -> pas de chemin
+        if c.type == "array":                         # app.get(['/a', '/b'], ...)
+            for e in c.children:
+                if e.type == "string":
+                    paths.append(_node_text(e, data).strip("`'\""))
+            break
+    return [p for p in paths if p]
+
+
+def _base_identifier(node, data):
+    """Identifiant le plus à gauche d'une expression : `passkey.loginOptions`
+    -> 'passkey', `login` -> 'login'. Sert à retrouver l'import correspondant."""
+    while node is not None and node.type == "member_expression":
+        node = node.child_by_field_name("object")
+    if node is not None and node.type == "identifier":
+        return _node_text(node, data)
+    return None
+
+
+def _handler_ref(args_node, data):
+    """(base_ident, member_or_None) du handler d'une route quand il n'est pas
+    une fonction inline mais une référence : `login` -> ('login', None),
+    `passkey.passkeyEndpoints` -> ('passkey', 'passkeyEndpoints'),
+    `login()` -> ('login', None), `utils.asyncHandler(passkey.loginOptions)` ->
+    on déballe le wrapper pour viser ('passkey', 'loginOptions'). None si
+    aucune référence exploitable."""
+    # dernier argument "parlant" (hors chaîne/tableau de chemin)
+    handler = None
+    for c in args_node.children:
+        if c.type in ("identifier", "member_expression", "call_expression"):
+            handler = c
+    if handler is None:
+        return None
+
+    def resolve(node, depth=0):
+        if node is None or depth > 4:
+            return None
+        if node.type == "identifier":
+            return (_node_text(node, data), None)
+        if node.type == "member_expression":
+            base = _base_identifier(node, data)
+            prop = node.child_by_field_name("property")
+            return (base, _node_text(prop, data) if prop else None) if base else None
+        if node.type == "call_expression":
+            # un wrapper type utils.asyncHandler(realHandler) : viser l'argument
+            inner = node.child_by_field_name("arguments")
+            if inner is not None:
+                for a in inner.children:
+                    if a.type in ("identifier", "member_expression"):
+                        r = resolve(a, depth + 1)
+                        if r:
+                            return r
+            return resolve(node.child_by_field_name("function"), depth + 1)
+        return None
+
+    return resolve(handler)
+
+
 def _express_params(body_text):
     out = set()
     for src, dot, brk in EXPRESS_PARAM_RE.findall(body_text):
@@ -228,6 +339,7 @@ def extract_express(text, rel):
         return []
     root, data = parsed
     funcs = _express_functions(root, data)
+    imports = _parse_imports(text)
 
     routes = []
 
@@ -238,32 +350,49 @@ def extract_express(text, rel):
             if (callee and callee.type == "member_expression" and args):
                 prop = callee.child_by_field_name("property")
                 method = _node_text(prop, data) if prop else ""
-                if method in EXPRESS_METHODS:
-                    # 1er argument chaîne = chemin ; handler = 1ère fonction.
-                    str_args = [c for c in args.children
-                                if c.type in ("string", "template_string")]
+                # L'objet appelé doit être une app/un routeur Express — PAS un
+                # client HTTP (`this.http.get`, `axios.get`, `fetch`…) qu'on
+                # croiserait dans du code FRONTEND. Sans ce filtre, du
+                # Angular/React produit des centaines de fausses « routes ».
+                obj = callee.child_by_field_name("object")
+                obj_base = (_base_identifier(obj, data) or "").lower() if obj else ""
+                looks_express = obj_base in ("app", "router", "api") or obj_base.endswith("router")
+                if method in EXPRESS_METHODS and looks_express:
+                    paths = _express_paths(args, data)
                     handlers = [c for c in args.children
                                 if c.type in ("arrow_function", "function",
                                               "function_expression")]
-                    if str_args:
-                        raw = _node_text(str_args[0], data)
-                        route_path = raw.strip("`'\"")
+                    if paths:
                         http = {"GET", "POST", "PUT", "DELETE", "PATCH"} \
                             if method == "all" else {method.upper()}
                         start = node.start_point[0] + 1
                         end = node.end_point[0] + 1
-                        r = RouteInfo(route_path, http, method, rel, start, end, "express")
-                        body_text = _node_text(handlers[0], data) if handlers else _node_text(node, data)
-                        r.params = _express_params(body_text)
-                        direct = _express_identity(body_text)
-                        # résolution transitive : la route appelle peut-être
-                        # currentUser(req) qui lit le cookie.
-                        called = set(CALL_RE.findall(body_text))
-                        trans = set(direct)
-                        for fn in called:
-                            trans |= _resolve_transitive(fn, funcs)
-                        r.identity_sources = trans
-                        routes.append(r)
+                        # handler inline -> on lit son corps ici ; sinon c'est
+                        # une référence (peut-être à un autre fichier) qu'on
+                        # résoudra plus tard.
+                        href = None if handlers else _handler_ref(args, data)
+                        for route_path in paths:   # un tableau = plusieurs routes
+                            r = RouteInfo(route_path, set(http), method, rel,
+                                          start, end, "express")
+                            if handlers:
+                                body_text = _node_text(handlers[0], data)
+                                r.params = _express_params(body_text)
+                                direct = _express_identity(body_text)
+                                called = set(CALL_RE.findall(body_text))
+                                trans = set(direct)
+                                for fn in called:
+                                    trans |= _resolve_transitive(fn, funcs)
+                                r.identity_sources = trans
+                            elif href:
+                                base, member = href
+                                r.handler_member = member
+                                # handler défini dans CE fichier -> on prend son corps
+                                if base in funcs:
+                                    r.identity_sources = _resolve_transitive(base, funcs)
+                                # handler importé d'un AUTRE fichier -> à résoudre
+                                if base in imports:
+                                    r.handler_import = imports[base]
+                            routes.append(r)
         for child in node.children:
             walk(child)
 
@@ -302,6 +431,7 @@ def build_route_index(source_dir):
     l'absence d'une dépendance ressemble à « le moteur n'a rien trouvé »."""
     routes = []
     saw_express_file = False
+    texts = {}                 # rel -> contenu, pour la résolution cross-fichier
     base = os.path.join(source_dir, "..")
     for root, _dirs, names in os.walk(source_dir):
         if "node_modules" in root.split(os.sep):
@@ -316,7 +446,10 @@ def build_route_index(source_dir):
             rel = os.path.relpath(path, base)
             with open(path, "r", encoding="utf-8", errors="replace") as fh:
                 text = fh.read()
+            texts[rel] = text
             routes.extend(extractor(text, rel))
+
+    _resolve_cross_file_handlers(routes, texts)
 
     if saw_express_file and not langsupport.tree_sitter_available():
         print("[route_linker] ⚠️  des fichiers JS/TS sont présents mais "
@@ -326,6 +459,46 @@ def build_route_index(source_dir):
     return routes
 
 
+def _resolve_module_path(importer_rel, module, known_files):
+    """Résout un import ('./routes/login' depuis 'juice-shop/server.ts') vers
+    un chemin relatif réel présent dans known_files, en essayant les
+    extensions usuelles et le repli /index. None si rien ne correspond ou si
+    l'import n'est pas relatif (paquet npm)."""
+    if not module.startswith("."):
+        return None                              # paquet npm, pas un fichier du projet
+    base_dir = os.path.dirname(importer_rel)
+    target = os.path.normpath(os.path.join(base_dir, module))
+    cands = [target + ext for ext in (".ts", ".js", ".tsx", ".jsx", ".mjs", ".cjs")]
+    cands += [os.path.join(target, "index" + ext)
+              for ext in (".ts", ".js", ".tsx", ".jsx")]
+    for c in cands:
+        if c in known_files:
+            return c
+    return None
+
+
+def _resolve_cross_file_handlers(routes, texts):
+    """Pour chaque route dont le handler est importé d'un autre fichier :
+    résout handler_import -> handler_file (fichier réel), puis remplit
+    params/identité en scannant ce fichier handler (le code vulnérable y vit,
+    pas à la ligne du app.post(...)). Sans ça, C n'aurait aucun paramètre à
+    attaquer pour une route dont la logique est dans un autre fichier (motif
+    de toutes les vraies applis, ex: Juice Shop)."""
+    known = set(texts)
+    for r in routes:
+        if not r.handler_import:
+            continue
+        hf = _resolve_module_path(r.file, r.handler_import, known)
+        if hf is None:
+            continue
+        r.handler_file = hf
+        htext = texts[hf]
+        # params/identité depuis le fichier handler (faute de mieux : tout le
+        # fichier ; affiné plus tard si un fichier exporte plusieurs handlers).
+        r.params |= _express_params(htext)
+        r.identity_sources |= _express_identity(htext)
+
+
 def find_routes_for_finding(file_rel, line, routes):
     """Résout une trouvaille (fichier, ligne) du raisonneur en route(s)
     RUNTIME réellement exécutées — par intervalle de lignes pour un fichier
@@ -333,8 +506,15 @@ def find_routes_for_finding(file_rel, line, routes):
     base = os.path.basename(file_rel)
     if file_rel.endswith(".html"):
         return [r for r in routes if base in r.templates]
-    return [r for r in routes
-            if r.file == file_rel and r.start_line <= line <= r.end_line]
+    # 1) handler inline : la trouvaille est dans l'intervalle du app.get(...).
+    inline = [r for r in routes
+              if r.file == file_rel and r.start_line <= line <= r.end_line]
+    # 2) handler cross-fichier : la trouvaille est dans le FICHIER importé
+    #    comme handler (ex: faille dans routes/login.ts, route déclarée dans
+    #    server.ts). Mapping au niveau fichier : si plusieurs routes importent
+    #    ce fichier, C testera chacune (les non-vulnérables -> FAUX POSITIF).
+    cross = [r for r in routes if r.handler_file == file_rel]
+    return inline + cross
 
 
 def identity_routes(routes):
@@ -511,6 +691,39 @@ def self_test():
         assert "/" in {r.path for r in identity_routes(list(jr.values()))}
         print("  [✓] Express : cookie 'uid' repéré via l'appel indirect à "
               "currentUser(req)")
+
+        # handler CROSS-FICHIER : le motif des vraies applis (Juice Shop) —
+        # route déclarée dans server.ts, code vulnérable dans routes/login.ts,
+        # reliés par un import. On vérifie que la trouvaille dans le fichier
+        # handler se mappe à la bonne route AVEC les bons paramètres (lus dans
+        # le fichier handler, pas à la ligne du app.post).
+        server_js = (
+            'import { login } from "./routes/login";\n'
+            'import * as verify from "./lib/verify";\n'
+            'app.post("/rest/user/login", login());\n'
+            'app.get(["/a", "/b"], verify.check());\n'          # chemins en tableau
+        )
+        login_js = (
+            'export function login() {\n'
+            '  return (req, res) => {\n'
+            '    const email = req.body.email;\n'               # param dans un AUTRE fichier
+            '    db.query("SELECT * WHERE email = \'" + email + "\'");\n'
+            '  };\n'
+            '}\n'
+        )
+        texts = {"server.ts": server_js, "routes/login.ts": login_js}
+        allr = extract_express(server_js, "server.ts") + extract_express(login_js, "routes/login.ts")
+        _resolve_cross_file_handlers(allr, texts)
+        login_route = next(r for r in allr if r.path == "/rest/user/login")
+        assert login_route.handler_file == "routes/login.ts", login_route.handler_file
+        assert ("form", "email") in login_route.params, login_route.params
+        # une trouvaille à la ligne SQLi du fichier handler -> cette route
+        hits = find_routes_for_finding("routes/login.ts", 4, allr)
+        assert any(r.path == "/rest/user/login" for r in hits), [r.path for r in hits]
+        # chemins en tableau -> deux routes distinctes
+        assert {"/a", "/b"} <= {r.path for r in allr}
+        print("  [✓] Express cross-fichier : routes/login.ts -> POST /rest/user/login "
+              "(params résolus dans le fichier handler) ; chemins en tableau gérés")
     else:
         print("  [i] tree-sitter absent : adaptateur Express non testé")
 

@@ -232,7 +232,7 @@ Motifs SÛRS — ne les signale PAS (sinon tu produis de faux positifs) :
     À PART, SANS être concaténée dans la chaîne. C'est la bonne pratique, c'est
     SÛR. Exemple sûr : `db.prepare("SELECT * FROM t WHERE id = ?").get(userId)`
     ou `cur.execute("... WHERE id = %s", (user_id,))`. Une SQLi n'existe QUE si
-    la valeur est COLLÉE dans la chaîne (concaténation `+`, f-string `f"...{x}"`,
+    la valeur est COLLÉE dans la chaîne (concaténation `+`, f-string `f"...{{x}}"`,
     template literal `` `...${{x}}...` ``, `.format(...)`, `% ...`).
     Ne confonds pas « la variable vient de l'utilisateur » (vrai mais sans
     danger si paramétrée) avec « la variable est concaténée dans le SQL » (le
@@ -609,6 +609,13 @@ def self_test():
               f"-> découpage par fonction multi-langage")
     else:
         print("  [i] tree-sitter absent : JS non testé (fallback fenêtre de lignes)")
+
+    # 4. le prompt se REND sans erreur (attrape les accolades mal échappées
+    #    dans la f-string : un `{x}` simple au lieu de `{{x}}` planterait en
+    #    production mais pas dans les tests qui ne rendaient pas le prompt).
+    rendered = build_user_prompt("demo.js", "   1| var q = 1;")
+    assert "demo.js" in rendered and "Code :" in rendered
+    print("  [✓] build_user_prompt se rend sans erreur (accolades bien échappées)")
 
     print("\n[self-test] OK — le parsing tolérant et la vérification fonctionnent.")
 

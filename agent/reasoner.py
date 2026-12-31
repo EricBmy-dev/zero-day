@@ -160,6 +160,10 @@ concaténation) et sont donc faciles à rater en lisant vite :
   1. Y a-t-il un `| safe`, un `Markup(...)`, un `autoescape false`, ou une
      chaîne HTML construite puis rendue avec `render_template_string` ?
      -> signale "xss", même si la variable affichée semble "propre".
+     `Markup(...)` compte MÊME quand il est niché dans une compréhension de
+     liste/dict ou une autre expression Python (pas seulement un appel isolé
+     du genre `x = Markup(y)`) — c'est le même piège qu'un `| safe` caché
+     dans un template, mais côté code Python au lieu du template.
   2. Y a-t-il une lecture de `request.cookies` ou `request.headers` dont la
      valeur sert ensuite à identifier un utilisateur (ex: requête par id),
      SANS vérification de signature ni de session serveur ?
@@ -180,6 +184,11 @@ Exemple 2 — route Flask :
   42|     return db.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
 Réponse attendue :
   {{"findings": [{{"line": 42, "type": "broken-auth", "snippet": "return db.execute(\\"SELECT * FROM accounts WHERE id = ?\\", (account_id,)).fetchone()", "reasoning": "account_id vient directement d'un cookie non signé : n'importe qui peut changer ce cookie pour se faire passer pour un autre compte, sans mot de passe ni session serveur", "confidence": 0.85}}]}}
+
+Exemple 3 — `Markup()` niché dans du code Python, PAS dans un template :
+  58|     items = [{{"user": c["user"], "text": Markup(c["text"])}} for c in rows]
+Réponse attendue :
+  {{"findings": [{{"line": 58, "type": "xss", "snippet": "items = [{{\\"user\\": c[\\"user\\"], \\"text\\": Markup(c[\\"text\\"])}} for c in rows]", "reasoning": "Markup(c['text']) marque ce texte comme HTML déjà sûr avant même d'atteindre le template : même si le template n'a aucun filtre | safe, Jinja2 ne l'échappera pas — si c['text'] vient d'un utilisateur (ex: un message posté par quelqu'un d'autre), c'est une faille XSS, cachée dans une compréhension de liste et non dans un appel isolé", "confidence": 0.85}}]}}
 
 Pour CHAQUE vulnérabilité trouvée, donne un objet avec :
   "line"       : le numéro de ligne exact (entier) affiché à gauche

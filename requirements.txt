@@ -1,3 +1,9 @@
 # Dépendances de la Phase 1 (cible + fuzzer). Tout est gratuit et léger.
 Flask==3.0.3
 requests==2.32.3
+
+# Partie B — découpage du code par fonction, multi-langage (tree-sitter).
+# tree-sitter-language-pack embarque les grammaires (~165 langages), donc
+# aucune compilation ni téléchargement de grammaire à l'exécution.
+tree-sitter==0.25.2
+tree-sitter-language-pack==2.4.0

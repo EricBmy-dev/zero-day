@@ -22,7 +22,6 @@ Usage :
 """
 
 import argparse
-import ast
 import difflib
 import json
 import os
@@ -30,6 +29,7 @@ from dataclasses import dataclass, asdict, field
 import time
 
 from llm_client import OllamaClient, OllamaError, parse_json_lenient
+import langsupport
 
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -131,29 +131,10 @@ def iter_chunks(lines, max_lines=120, overlap=15):
         i += max_lines - overlap
 
 
-def function_ranges(source_text):
-    """Lignes (début, fin), 1-based inclusives, de chaque fonction/route de
-    NIVEAU MODULE d'un fichier Python, dans l'ordre. None si le fichier ne
-    parse pas (ast.parse échoue) ou n'a aucune fonction — on retombe alors
-    sur le découpage par fenêtre de lignes."""
-    try:
-        tree = ast.parse(source_text)
-    except SyntaxError:
-        return None
-    ranges = [
-        (node.lineno, node.end_lineno)
-        for node in ast.iter_child_nodes(tree)
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and getattr(node, "end_lineno", None) is not None
-    ]
-    return sorted(ranges) or None
-
-
-def iter_py_chunks(lines, source_text, max_lines):
-    """Découpe un fichier Python PAR FONCTION plutôt que par fenêtre de
-    lignes fixe (iter_chunks) : deux failles dans deux fonctions distinctes
-    ne finissent donc JAMAIS diluées dans le même bloc, même proches en
-    numéro de ligne absolu.
+def iter_function_chunks(lines, source_text, lang, max_lines):
+    """Découpe le code PAR FONCTION plutôt que par fenêtre de lignes fixe
+    (iter_chunks) : deux failles dans deux fonctions distinctes ne finissent
+    donc JAMAIS diluées dans le même bloc, même proches en numéro de ligne.
 
     Observé en pratique : un SQLi (dans une fonction) et un XSS (dans la
     suivante), à seulement 33 lignes d'écart, tombaient dans le MÊME bloc
@@ -164,11 +145,16 @@ def iter_py_chunks(lines, source_text, max_lines):
     fonction entière, elle, sépare TOUJOURS deux fonctions différentes,
     quelle que soit leur proximité en lignes.
 
+    Les frontières de fonctions viennent de langsupport (tree-sitter), donc
+    ça marche pour tout langage qu'il connaît, pas seulement Python. Si le
+    langage est inconnu ou tree-sitter absent, on retombe sur le découpage
+    par fenêtre de lignes — jamais de plantage.
+
     Les fonctions proches sont regroupées jusqu'à ~max_lines (pour garder
     du contexte et limiter le nombre d'appels au modèle) ; une fonction à
     elle seule plus longue que max_lines part quand même entière, jamais
     coupée en plein milieu."""
-    ranges = function_ranges(source_text)
+    ranges = langsupport.function_ranges(source_text, lang) if lang else None
     if not ranges:
         yield from iter_chunks(lines, max_lines=max_lines)
         return
@@ -366,9 +352,11 @@ class Reasoner:
             source_text = fh.read()
         lines = source_text.splitlines()
 
-        self._log(f"\n--- Analyse de {rel} ({len(lines)} lignes) ---")
-        if rel.endswith(".py"):
-            chunker = iter_py_chunks(lines, source_text, self.max_lines)
+        lang = langsupport.lang_for_path(path)
+        self._log(f"\n--- Analyse de {rel} ({len(lines)} lignes"
+                  f"{', ' + lang if lang else ''}) ---")
+        if lang:
+            chunker = iter_function_chunks(lines, source_text, lang, self.max_lines)
         else:
             chunker = iter_chunks(lines, max_lines=self.max_lines)
         for start_line, block in chunker:
@@ -497,7 +485,7 @@ def self_test():
         "    body = Markup(x)  # xss ici\n"
     )
     py_lines = py_source.splitlines()
-    py_chunks = list(iter_py_chunks(py_lines, py_source, max_lines=30))
+    py_chunks = list(iter_function_chunks(py_lines, py_source, "python", max_lines=30))
     sqli_chunk = next(i for i, (s, b) in enumerate(py_chunks)
                        if any("sqli ici" in line for line in b))
     xss_chunk = next(i for i, (s, b) in enumerate(py_chunks)
@@ -506,8 +494,30 @@ def self_test():
         "le découpage par fonction doit séparer deux fonctions distinctes "
         "dans des blocs différents, même rapprochées en lignes"
     )
-    print(f"  [✓] iter_py_chunks sépare {len(py_chunks)} blocs : sqli et xss "
-          f"(fonctions différentes) ne finissent pas dans le même bloc")
+    print(f"  [✓] iter_function_chunks (python) sépare {len(py_chunks)} blocs : "
+          f"sqli et xss (fonctions différentes) ne finissent pas dans le même bloc")
+
+    # même garantie sur un AUTRE langage (JavaScript), pour prouver que le
+    # découpage par fonction n'est pas spécifique à Python : deux fonctions
+    # distinctes, deux blocs distincts.
+    js_source = (
+        "function f_a() {\n" + "\n".join(f"  var x{i} = {i};" for i in range(20)) + "\n}\n"
+        "function f_b() {\n  var q = `SELECT * FROM t WHERE x = '${x}'`; // sqli ici\n}\n"
+        "function f_c() {\n" + "\n".join(f"  var y{i} = {i};" for i in range(20)) + "\n}\n"
+        "function f_d() {\n  el.innerHTML = x; // xss ici\n}\n"
+    )
+    js_lines = js_source.splitlines()
+    js_chunks = list(iter_function_chunks(js_lines, js_source, "javascript", max_lines=30))
+    js_sqli = next(i for i, (s, b) in enumerate(js_chunks)
+                   if any("sqli ici" in line for line in b))
+    js_xss = next(i for i, (s, b) in enumerate(js_chunks)
+                  if any("xss ici" in line for line in b))
+    if langsupport.tree_sitter_available():
+        assert js_sqli != js_xss, "même garantie attendue en JavaScript"
+        print(f"  [✓] iter_function_chunks (javascript) sépare aussi sqli et xss "
+              f"-> découpage par fonction multi-langage")
+    else:
+        print("  [i] tree-sitter absent : JS non testé (fallback fenêtre de lignes)")
 
     print("\n[self-test] OK — le parsing tolérant et la vérification fonctionnent.")
 

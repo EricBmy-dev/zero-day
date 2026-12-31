@@ -75,6 +75,22 @@ def lang_for_path(path):
     return EXT_TO_LANG.get(os.path.splitext(path)[1].lower())
 
 
+def parse(source_text, lang):
+    """(nœud racine, octets source) de l'arbre tree-sitter, ou None si
+    tree-sitter est absent, le langage inconnu, ou le code ne parse pas.
+    Les octets source permettent de récupérer le texte exact d'un nœud via
+    node.start_byte:node.end_byte. Partagé par le découpage (reasoner) et la
+    détection de routes (route_linker)."""
+    if not _TS_AVAILABLE:
+        return None
+    try:
+        data = source_text.encode("utf-8", errors="replace")
+        tree = Parser(get_language(lang)).parse(data)
+        return tree.root_node, data
+    except Exception:
+        return None
+
+
 def tree_sitter_available():
     return _TS_AVAILABLE
 

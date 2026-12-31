@@ -1,0 +1,12 @@
+{
+  "name": "notesbox",
+  "version": "1.0.0",
+  "description": "Cible vulnérable #3 (Express/Node) — labo zero-day",
+  "private": true,
+  "type": "commonjs",
+  "scripts": { "start": "node --experimental-sqlite app.js" },
+  "dependencies": {
+    "express": "^4.21.2",
+    "cookie-parser": "^1.4.7"
+  }
+}

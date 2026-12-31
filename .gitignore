@@ -4,6 +4,9 @@ venv/
 __pycache__/
 *.pyc
 
+# Dépendances Node (cible Express) — réinstallables via `npm install`.
+node_modules/
+
 # Données générées par le labo (base de la cible, résultats des scans)
 # -> reconstructibles via schema.sql / fuzzer.py / reasoner.py, pas du code.
 data/*.db

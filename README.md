@@ -209,6 +209,42 @@ final grâce au contrôle systématique de C, qui ne dépend pas de B) : B peut
 donner le mauvais `type` à une ligne pourtant correctement repérée, quand le
 découpage par fonction l'isole d'un vrai appel de route.
 
+### Vers n'importe quel langage : 3e cible Express/Node (`target3/`)
+
+`target/` et `target2/` sont en Python/Flask. `target3/` (NotesBox) est en
+**JavaScript/Express** — autre langage ET autre framework — avec les mêmes
+familles de failles, pour vérifier que le moteur n'est pas figé sur
+Python/Flask :
+
+| | `target/`·`target2/` (Python/Flask) | `target3/` (Node/Express) |
+|---|---|---|
+| Découpage de B | tree-sitter (par fonction) | tree-sitter (par fonction) |
+| Détection de routes | adaptateur Flask (`@app.route`) | adaptateur Express (`app.get(...)`) |
+| SQLi | concaténation / f-string | concaténation JS |
+| XSS | `\| safe` / `Markup()` | interpolation `` `...${x}...` `` |
+| Identité crue | cookie / header | cookie `uid` (via `currentUser(req)`) |
+
+Deux briques ont été rendues **agnostiques au langage/framework** pour ça :
+- `agent/langsupport.py` : le découpage par fonction de B passe du module
+  `ast` (Python seul) à **tree-sitter** (~165 langages, même API).
+- `agent/route_linker.py` : architecture d'**adaptateurs**, un par framework
+  (Flask, Express). Les sondes de preuve de C (SQLi, XSS, auth) n'ont PAS
+  changé — elles parlent HTTP, donc elles étaient déjà agnostiques.
+
+```bash
+cd target3 && npm install && cd ..
+node --experimental-sqlite target3/app.js &   # -> http://127.0.0.1:8002
+python agent/reasoner.py --model qwen2.5-coder --source target3
+python agent/validator.py --url http://127.0.0.1:8002 --source target3
+```
+
+**Résultat (validateur C contre le serveur Express live, trouvailles de B
+simulées)** : les 3 familles sont confirmées sur du JavaScript, avec
+`validator.py` inchangé — SQLi et XSS via B→route, et l'identité par cookie
+`uid` (lue indirectement par `currentUser(req)`) confirmée par le contrôle
+systématique de C. Reste à relancer le vrai raisonneur B (Ollama) dessus pour
+mesurer sa détection sur du JS.
+
 ## Dashboard temps réel
 
 Le dashboard **pilote et affiche** les trois cerveaux depuis une page web,

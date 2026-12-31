@@ -185,6 +185,30 @@ python agent/reasoner.py --model qwen2.5-coder --source target2
 python agent/validator.py --url http://127.0.0.1:8001 --source target2
 ```
 
+**Résultat (qwen2.5-coder, sur machine réelle)** — les 3 familles de failles
+sont retrouvées sur ce code jamais vu, malgré une syntaxe différente :
+
+| Faille | Détectée par | Note |
+|---|---|---|
+| SQLi (f-string) | B puis confirmée par C | — |
+| XSS (`Markup()` en Python) | B puis confirmée par C | a demandé 2 correctifs (voir ci-dessous) |
+| Broken-auth (header) | **C seul**, indépendamment de B | B a bien repéré la ligne mais lui a parfois donné le mauvais type (`sqli` au lieu de `broken-auth`) |
+
+Deux limites réelles ont été trouvées et corrigées *en cours de route*, sur
+ce code jamais vu, pas en se fiant aux seuls auto-tests :
+- une route paramétrée (`/tickets/<int:ticket_id>`) était envoyée littéralement
+  à l'URL → `concrete_path()` dans `route_linker.py`.
+- `Markup()` niché dans une compréhension Python, à 33 lignes d'un autre
+  soupçon (SQLi), finissait dilué dans le même bloc de lignes et était
+  systématiquement raté → `iter_py_chunks()` dans `reasoner.py` découpe
+  maintenant un fichier `.py` **par fonction** (AST), jamais par fenêtre de
+  lignes fixe.
+
+Limite restante, non corrigée pour l'instant (sans impact sur le résultat
+final grâce au contrôle systématique de C, qui ne dépend pas de B) : B peut
+donner le mauvais `type` à une ligne pourtant correctement repérée, quand le
+découpage par fonction l'isole d'un vrai appel de route.
+
 ## Dashboard temps réel
 
 Le dashboard **pilote et affiche** les trois cerveaux depuis une page web,

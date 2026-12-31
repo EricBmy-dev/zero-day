@@ -16,3 +16,6 @@ data/*.json
 .env
 *.key
 *.pem
+
+# Cible de test externe (appli vulnérable connue), clonée localement, jamais commitée
+juice-shop/

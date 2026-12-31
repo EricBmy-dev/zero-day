@@ -94,13 +94,17 @@ def load_suspects(fuzzer_path, reasoner_path, source_dir=DEFAULT_SOURCE):
     """
     suspects = {}
 
-    def _add(method, path, param, vtype, who):
+    def _add(method, path, param, vtype, who, body_kind="form"):
         key = (method, path, param, vtype)
         s = suspects.setdefault(key, {
             "method": method, "path": path, "param": param,
-            "type": vtype, "suspected_by": set(),
+            "type": vtype, "suspected_by": set(), "body_kind": body_kind,
         })
         s["suspected_by"].add(who)
+        # Une route REST (Express) lit un corps JSON : si une cible est vue à
+        # la fois via form et json, json l'emporte (plus courant en API).
+        if body_kind == "json":
+            s["body_kind"] = "json"
 
     if os.path.exists(fuzzer_path):
         with open(fuzzer_path, "r", encoding="utf-8") as fh:
@@ -123,9 +127,10 @@ def load_suspects(fuzzer_path, reasoner_path, source_dir=DEFAULT_SOURCE):
             if vtype not in PROBES:
                 continue
             for route in find_routes_for_finding(f["file"], f["line"], routes):
+                body_kind = "json" if route.framework == "express" else "form"
                 for method, param in candidate_params(route):
                     _add(method, concrete_path(route.path), param, vtype,
-                        f"reasoner (L{f['line']} {f['file']} -> route)")
+                        f"reasoner (L{f['line']} {f['file']} -> route)", body_kind)
 
         reasoner_types = {f["type"] for f in verified}
         for key, s in suspects.items():
@@ -156,16 +161,29 @@ def _origin_label(suspected_by):
 # ---------------------------------------------------------------------------
 # Étape 2 : les sondes de preuve, une par type de faille
 # ---------------------------------------------------------------------------
-def _send(session, base_url, method, path, param, value, fixed=None):
+def _send(session, base_url, method, path, param, value, fixed=None, body_kind="form"):
+    """Envoie une requête en plaçant `value` dans `param`.
+
+    body_kind décide de l'encodage du corps pour un non-GET : "form"
+    (application/x-www-form-urlencoded, ex: Flask request.form) ou "json"
+    (application/json, ex: une API REST Express qui lit req.body via
+    express.json). C'est indispensable sur une vraie API : envoyer du form à
+    une route qui n'écoute que du JSON laisserait req.body.param VIDE, et la
+    preuve conclurait à tort « FAUX POSITIF » (faux négatif de C)."""
     url = base_url.rstrip("/") + path
     data = dict(fixed or {})
     data[param] = value
-    if method == "GET":
+    m = (method or "GET").upper()
+    if m == "GET":
         return session.get(url, params=data, timeout=10)
-    return session.post(url, data=data, timeout=10)
+    sender = {"POST": session.post, "PUT": session.put,
+              "PATCH": session.patch, "DELETE": session.delete}.get(m, session.post)
+    if body_kind == "json":
+        return sender(url, json=data, timeout=10)
+    return sender(url, data=data, timeout=10)
 
 
-def probe_sqli(session, base_url, method, path, param, fixed=None):
+def probe_sqli(session, base_url, method, path, param, fixed=None, body_kind="form"):
     """Preuve booléenne d'injection SQL — ne suppose RIEN du schéma de la
     base. Un payload toujours-vrai et un payload toujours-faux doivent
     produire des réponses nettement différentes si l'entrée contrôle
@@ -181,8 +199,8 @@ def probe_sqli(session, base_url, method, path, param, fixed=None):
     true_payload = "' OR '1'='1' -- "
     false_payload = "' AND '1'='2' -- "
     try:
-        r_true = _send(session, base_url, method, path, param, true_payload, fixed)
-        r_false = _send(session, base_url, method, path, param, false_payload, fixed)
+        r_true = _send(session, base_url, method, path, param, true_payload, fixed, body_kind)
+        r_false = _send(session, base_url, method, path, param, false_payload, fixed, body_kind)
     except requests.RequestException as e:
         return "NON TESTABLE", f"Erreur réseau pendant la preuve : {e}", {}
 
@@ -212,7 +230,7 @@ def probe_sqli(session, base_url, method, path, param, fixed=None):
     ), proof
 
 
-def probe_xss(session, base_url, method, path, param, fixed=None):
+def probe_xss(session, base_url, method, path, param, fixed=None, body_kind="form"):
     """Preuve directe de XSS réfléchi ou stocké : le payload (avec un
     marqueur unique, pour éviter tout faux positif par coïncidence) doit
     ressortir TEL QUEL, non échappé, dans le HTML renvoyé."""
@@ -220,7 +238,7 @@ def probe_xss(session, base_url, method, path, param, fixed=None):
     payload = f"<script>/*{marker}*/alert(1)</script>"
 
     try:
-        r = _send(session, base_url, method, path, param, payload, fixed)
+        r = _send(session, base_url, method, path, param, payload, fixed, body_kind)
         # Pour un formulaire POST (ex: livre d'or), le payload est stocké :
         # il faut recharger la page en GET pour voir s'il ressort.
         page = session.get(base_url.rstrip("/") + path, timeout=10) if method == "POST" else r
@@ -251,7 +269,7 @@ def probe_xss(session, base_url, method, path, param, fixed=None):
     ), proof
 
 
-def probe_command_injection(session, base_url, method, path, param, fixed=None):
+def probe_command_injection(session, base_url, method, path, param, fixed=None, body_kind="form"):
     """Preuve SÛRE et NON DESTRUCTIVE d'injection de commande système.
 
     On n'exécute RIEN de dangereux : pas de lecture de fichier, pas de
@@ -286,7 +304,7 @@ def probe_command_injection(session, base_url, method, path, param, fixed=None):
     tried = []
     for payload in payloads:
         try:
-            r = _send(session, base_url, method, path, param, payload, fixed)
+            r = _send(session, base_url, method, path, param, payload, fixed, body_kind)
         except requests.RequestException:
             continue
         page_txt = r.text if method == "GET" else (
@@ -414,7 +432,8 @@ class Validator:
             probe = PROBES[vtype]
             origin = _origin_label(s["suspected_by"])
             self._log(f"\n=== Validation : {method} {path} :: {param} ({vtype}) [origine: {origin}] ===")
-            verdict, reasoning, proof = probe(self.session, self.base_url, method, path, param)
+            verdict, reasoning, proof = probe(self.session, self.base_url, method, path, param,
+                                              None, s.get("body_kind", "form"))
             self._record(f"{method} {path} (param={param})", vtype,
                         s["suspected_by"], verdict, reasoning, proof)
 
@@ -526,6 +545,19 @@ def self_test():
         text = request.args.get("text", "")            # réfléchi, jamais exécuté
         return f"<pre>{text}</pre>"
 
+    @app.route("/login_json", methods=["POST"])
+    def login_json():
+        # Lit UNIQUEMENT le corps JSON (comme une API REST type Juice Shop) :
+        # un envoi form-encodé laisserait email vide. Troué : email concaténé.
+        body = request.get_json(silent=True) or {}
+        email = body.get("email", "")
+        sql = "SELECT name FROM t WHERE name = '" + email + "'"   # volontairement troué
+        try:
+            rows = conn.execute(sql).fetchall()
+        except Exception as e:
+            return str(e), 500
+        return repr(rows)
+
     port = 58391
     server = threading.Thread(
         target=lambda: app.run(host="127.0.0.1", port=port, debug=False, use_reloader=False),
@@ -566,6 +598,20 @@ def self_test():
     verdict, reasoning, _ = probe_command_injection(session, base_url, "GET", "/cmd_safe", "text")
     print(f"  -> {verdict} : {reasoning[:100]}")
     assert verdict == "FAUX POSITIF"
+
+    print("--- sonde SQLi sur /login_json en corps JSON (doit être CONFIRMÉE) ---")
+    verdict, reasoning, _ = probe_sqli(session, base_url, "POST", "/login_json", "email",
+                                       body_kind="json")
+    print(f"  -> {verdict} : {reasoning[:100]}")
+    assert verdict == "FAILLE CONFIRMÉE", "une route REST JSON doit être prouvée en JSON"
+
+    print("--- même route en FORM (doit ÉCHOUER : prouve que l'encodage compte) ---")
+    verdict, _, _ = probe_sqli(session, base_url, "POST", "/login_json", "email",
+                               body_kind="form")
+    print(f"  -> {verdict} (form n'atteint pas req.get_json)")
+    assert verdict != "FAILLE CONFIRMÉE", (
+        "en form-encodé, le corps JSON reste vide : la preuve ne doit PAS passer, "
+        "ce qui justifie le choix d'encodage selon le framework")
 
     # route_linker a besoin d'un VRAI fichier source à lire (il ne lit jamais
     # la mémoire du processus) : on écrit sur disque le même code que les

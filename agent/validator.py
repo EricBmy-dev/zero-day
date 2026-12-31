@@ -39,6 +39,7 @@ Usage :
 import argparse
 import json
 import os
+import random
 import time
 from dataclasses import dataclass, asdict, field
 
@@ -250,6 +251,63 @@ def probe_xss(session, base_url, method, path, param, fixed=None):
     ), proof
 
 
+def probe_command_injection(session, base_url, method, path, param, fixed=None):
+    """Preuve SÛRE et NON DESTRUCTIVE d'injection de commande système.
+
+    On n'exécute RIEN de dangereux : pas de lecture de fichier, pas de
+    suppression, pas d'accès réseau. On s'appuie sur une arithmétique de
+    shell avec deux nombres aléatoires — `$((a*b))`. Si la réponse contient
+    le RÉSULTAT CALCULÉ (ex: 697) alors que la requête, elle, ne contenait
+    que l'expression `$((17*41))`, c'est que le shell a bel et bien évalué
+    notre injection : seule une vraie exécution shell peut produire ce
+    nombre. Les deux nombres aléatoires écartent toute coïncidence ou cache.
+
+    Si seul le texte brut du payload ressort (sans le résultat calculé),
+    c'est au pire de la réflexion type XSS, pas une exécution -> FAUX
+    POSITIF. C'est la même philosophie différentielle que les autres sondes :
+    une preuve que seul le bug peut produire."""
+    a = random.randint(100, 999)
+    b = random.randint(100, 999)
+    expected = f"zd{a * b}"                       # le marqueur = le RÉSULTAT
+    expr = f"$(({a}*{b}))"                         # ce que le shell doit calculer
+    # Plusieurs ruptures de contexte shell courantes : séparateur de commande,
+    # ET logique, pipe, et substitution en backticks. Une seule qui marche
+    # suffit à prouver l'exécution. Le ` #` final est un COMMENTAIRE shell qui
+    # neutralise tout ce que l'appli aurait concaténé APRÈS notre entrée (ex:
+    # « | wc -w ») — sinon ce suffixe peut consommer notre marqueur (vu en
+    # pratique). Même principe que le `-- ` de la sonde SQLi.
+    payloads = [
+        f"; echo zd{expr} #",
+        f"&& echo zd{expr} #",
+        f"| echo zd{expr} #",
+        f"`echo zd{expr}` #",
+        f"$(echo zd{expr}) #",
+    ]
+    tried = []
+    for payload in payloads:
+        try:
+            r = _send(session, base_url, method, path, param, payload, fixed)
+        except requests.RequestException:
+            continue
+        page_txt = r.text if method == "GET" else (
+            session.get(base_url.rstrip("/") + path, timeout=10).text)
+        tried.append(payload)
+        if expected in page_txt:
+            idx = page_txt.find(expected)
+            return "FAILLE CONFIRMÉE", (
+                f"L'injection {payload!r} fait apparaître {expected!r} dans la "
+                f"réponse : le shell a CALCULÉ {a}*{b}={a * b}, ce que seule une "
+                f"vraie exécution de commande système peut produire (le payload "
+                f"envoyé ne contenait que l'expression, pas le résultat)."
+            ), {"payload": payload, "resultat_calcule": expected,
+                 "extrait": page_txt[max(0, idx - 30): idx + len(expected) + 30]}
+
+    return "FAUX POSITIF", (
+        "Aucun des payloads d'injection ne fait apparaître le résultat calculé "
+        "par le shell : l'entrée ne semble pas exécutée comme une commande."
+    ), {"payloads_essayes": tried}
+
+
 IDENTITY_CANDIDATES = ("1", "2", "3", "admin", "administrator")
 
 
@@ -326,6 +384,7 @@ def probe_broken_auth_route(base_url, route):
 PROBES = {
     "sqli": probe_sqli,
     "xss": probe_xss,
+    "command-injection": probe_command_injection,
 }
 
 
@@ -453,6 +512,20 @@ def self_test():
         _ = request.cookies.get("role", "guest")       # lu, mais jamais utilisé
         return "role=guest secret=n/a"
 
+    @app.route("/cmd_vuln")
+    def cmd_vuln():
+        import subprocess
+        text = request.args.get("text", "")
+        # volontairement troué : entrée concaténée dans une commande shell
+        out = subprocess.run("echo " + text, shell=True,
+                             capture_output=True, text=True).stdout
+        return f"<pre>{out}</pre>"
+
+    @app.route("/cmd_safe")
+    def cmd_safe():
+        text = request.args.get("text", "")            # réfléchi, jamais exécuté
+        return f"<pre>{text}</pre>"
+
     port = 58391
     server = threading.Thread(
         target=lambda: app.run(host="127.0.0.1", port=port, debug=False, use_reloader=False),
@@ -481,6 +554,16 @@ def self_test():
 
     print("--- sonde XSS sur /xss_safe (doit être FAUX POSITIF) ---")
     verdict, reasoning, _ = probe_xss(session, base_url, "GET", "/xss_safe", "q")
+    print(f"  -> {verdict} : {reasoning[:100]}")
+    assert verdict == "FAUX POSITIF"
+
+    print("--- sonde command-injection sur /cmd_vuln (doit être CONFIRMÉE) ---")
+    verdict, reasoning, _ = probe_command_injection(session, base_url, "GET", "/cmd_vuln", "text")
+    print(f"  -> {verdict} : {reasoning[:100]}")
+    assert verdict == "FAILLE CONFIRMÉE"
+
+    print("--- sonde command-injection sur /cmd_safe (doit être FAUX POSITIF) ---")
+    verdict, reasoning, _ = probe_command_injection(session, base_url, "GET", "/cmd_safe", "text")
     print(f"  -> {verdict} : {reasoning[:100]}")
     assert verdict == "FAUX POSITIF"
 

@@ -17,6 +17,7 @@
 const express = require("express");
 const cookieParser = require("cookie-parser");
 const { DatabaseSync } = require("node:sqlite");
+const { execSync } = require("child_process");
 
 const app = express();
 app.use(express.urlencoded({ extended: false }));
@@ -103,6 +104,18 @@ app.get("/notes/:id", (req, res) => {
        <div>Aperçu : ${comment}</div>`
     )
   );
+});
+
+// --- petit outil "diagnostic" : compte les mots d'une note via le shell ----
+// L'entrée est concaténée dans une commande système passée à /bin/sh.
+app.get("/tools/wordcount", (req, res) => {
+  const text = req.query.text || "";
+  try {
+    const out = execSync("echo " + text + " | wc -w").toString();
+    res.send(page("Word count", `<pre>${out}</pre>`));
+  } catch (e) {
+    res.send(page("Word count", `<pre>${e.message}</pre>`));
+  }
 });
 
 app.listen(8002, "127.0.0.1", () => {

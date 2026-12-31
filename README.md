@@ -129,6 +129,13 @@ Méthodes de preuve :
   (`' AND '1'='2' -- `) doivent produire des réponses nettement différentes.
 - **XSS** : le payload (avec un marqueur unique) doit ressortir **tel quel**,
   non échappé, dans le HTML renvoyé.
+- **Injection de commande** : preuve **sûre et non destructive** par
+  arithmétique de shell. On injecte `$((a*b))` avec deux nombres aléatoires ;
+  si le *résultat calculé* (ex: `zd334488`) apparaît dans la réponse alors que
+  la requête ne contenait que l'expression, c'est que le shell a réellement
+  exécuté notre entrée — seule une vraie exécution peut produire ce nombre.
+  Aucune lecture de fichier ni action destructrice. Un `#` final neutralise ce
+  que l'appli concatène après (même principe que le `-- ` du SQLi).
 - **Authentification cassée** : contrôle **systématique et générique**,
   indépendant des soupçons de A et B (comme le ferait un chercheur humain) —
   `route_linker` repère statiquement TOUTE route qui lit une identité depuis

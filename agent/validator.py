@@ -41,11 +41,14 @@ from dataclasses import dataclass, asdict, field
 
 import requests
 
+from route_linker import build_route_index, find_routes_for_finding, candidate_params
+
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_FUZZER_IN = os.path.join(BASE_DIR, "..", "data", "findings_fuzzer.json")
 DEFAULT_REASONER_IN = os.path.join(BASE_DIR, "..", "data", "findings_reasoner.json")
 DEFAULT_OUT = os.path.join(BASE_DIR, "..", "data", "findings_validated.json")
+DEFAULT_SOURCE = os.path.join(BASE_DIR, "..", "target")
 
 
 @dataclass
@@ -62,21 +65,35 @@ class Verdict:
 # ---------------------------------------------------------------------------
 # Étape 1 : rassembler les soupçons de A et B
 # ---------------------------------------------------------------------------
-def load_suspects(fuzzer_path, reasoner_path):
+def load_suspects(fuzzer_path, reasoner_path, source_dir=DEFAULT_SOURCE):
     """Construit la liste des (méthode, chemin, paramètre, type) à vérifier.
 
-    Seul le fuzzer (A) donne un EMPLACEMENT RUNTIME précis (méthode, URL,
-    paramètre) : c'est lui qui alimente les sondes ci-dessous. Le raisonneur
-    (B) ne connaît que des numéros de ligne dans le code, pas la route HTTP
-    qui l'utilise — on ne peut donc pas (encore) transformer ses trouvailles
-    en requêtes à tester. On s'en sert uniquement comme CORROBORATION
-    textuelle : si B a aussi suspecté ce même type de faille quelque part
-    dans le code, on le note, ça renforce la confiance globale, mais ça ne
-    crée pas de nouvelle cible de test. (Piste d'amélioration future :
-    apprendre au raisonneur à associer une ligne de code à la route Flask
-    qui l'exécute.)
+    Deux sources, désormais TOUTES DEUX capables de créer de vraies cibles
+    de test (pas seulement de la corroboration) :
+
+      - Le fuzzer (A) donne directement un emplacement RUNTIME (méthode,
+        URL, paramètre) : on les prend tels quels.
+      - Le raisonneur (B) ne connaît que des numéros de ligne dans le code.
+        On les RÉSOUT en route Flask réelle avec route_linker (analyse
+        statique par AST : quelle route rend ce template, ou contient
+        cette ligne, et quels paramètres HTTP lit-elle ?). Une trouvaille
+        de B peut donc désormais produire une cible qu'A n'a jamais
+        suspectée — utile si le fuzzer n'a pas exploré cette route, ou pas
+        deviné ce nom de paramètre.
+
+    Quand la résolution échoue (route non trouvée, type non testable par
+    une sonde), B sert au moins de corroboration textuelle par type, comme
+    avant : ça renforce la confiance globale sans créer de cible.
     """
     suspects = {}
+
+    def _add(method, path, param, vtype, who):
+        key = (method, path, param, vtype)
+        s = suspects.setdefault(key, {
+            "method": method, "path": path, "param": param,
+            "type": vtype, "suspected_by": set(),
+        })
+        s["suspected_by"].add(who)
 
     if os.path.exists(fuzzer_path):
         with open(fuzzer_path, "r", encoding="utf-8") as fh:
@@ -86,17 +103,24 @@ def load_suspects(fuzzer_path, reasoner_path):
                 vtype = sig["type"]
                 if vtype not in PROBES:
                     continue        # pas de sonde pour ce type -> on ignore
-                key = (f["method"], f["path"], f["param"], vtype)
-                s = suspects.setdefault(key, {
-                    "method": f["method"], "path": f["path"], "param": f["param"],
-                    "type": vtype, "suspected_by": set(),
-                })
-                s["suspected_by"].add("fuzzer")
+                _add(f["method"], f["path"], f["param"], vtype, "fuzzer")
 
     if os.path.exists(reasoner_path):
         with open(reasoner_path, "r", encoding="utf-8") as fh:
             reasoner_findings = json.load(fh)
-        reasoner_types = {f["type"] for f in reasoner_findings if f.get("verified")}
+        verified = [f for f in reasoner_findings if f.get("verified")]
+
+        routes = build_route_index(source_dir)
+        for f in verified:
+            vtype = f["type"]
+            if vtype not in PROBES:
+                continue
+            for route in find_routes_for_finding(f["file"], f["line"], routes):
+                for method, param in candidate_params(route):
+                    _add(method, route.path, param, vtype,
+                        f"reasoner (L{f['line']} {f['file']} -> route)")
+
+        reasoner_types = {f["type"] for f in verified}
         for key, s in suspects.items():
             if s["type"] in reasoner_types:
                 s["suspected_by"].add("reasoner (corroboration par type)")
@@ -254,14 +278,15 @@ class Validator:
         self.verbose = verbose
         self.verdicts = []
 
-    def run(self, fuzzer_path=DEFAULT_FUZZER_IN, reasoner_path=DEFAULT_REASONER_IN):
+    def run(self, fuzzer_path=DEFAULT_FUZZER_IN, reasoner_path=DEFAULT_REASONER_IN,
+            source_dir=DEFAULT_SOURCE):
         if not any(h in self.base_url for h in ("127.0.0.1", "localhost", "0.0.0.0")):
             raise SystemExit(
                 "Refus : le validateur est réservé à une cible LOCALE "
                 "(127.0.0.1 / localhost). C'est volontaire."
             )
 
-        suspects = load_suspects(fuzzer_path, reasoner_path)
+        suspects = load_suspects(fuzzer_path, reasoner_path, source_dir)
         self._log(f"[validator] {len(suspects)} soupçon(s) de A/B à valider "
                   f"(types testables : {', '.join(PROBES)})")
 
@@ -387,6 +412,8 @@ def main():
     parser.add_argument("--fuzzer-in", default=DEFAULT_FUZZER_IN)
     parser.add_argument("--reasoner-in", default=DEFAULT_REASONER_IN)
     parser.add_argument("--out", default=DEFAULT_OUT)
+    parser.add_argument("--source", default=DEFAULT_SOURCE,
+                        help="code source de la cible (pour résoudre les lignes de B en routes)")
     parser.add_argument("--self-test", action="store_true",
                         help="teste les sondes sur une mini-cible jetable et quitte")
     args = parser.parse_args()
@@ -396,7 +423,8 @@ def main():
         return
 
     validator = Validator(args.url)
-    validator.run(fuzzer_path=args.fuzzer_in, reasoner_path=args.reasoner_in)
+    validator.run(fuzzer_path=args.fuzzer_in, reasoner_path=args.reasoner_in,
+                 source_dir=args.source)
     validator.save(args.out)
 
 

@@ -283,6 +283,30 @@ maillon faible** — attendu pour un petit LLM local. C'est précisément
 l'argument pour, à terme, pouvoir brancher un modèle plus fort (voir la
 roadmap : BYO agent / API) tout en gardant le filet de sécurité de C.
 
+### Fiabiliser B sans changer de modèle
+
+On ne peut ni ré-entraîner ni remplacer le petit modèle local (zéro budget).
+Mais ses trois défauts observés ci-dessus sont attaquables par des garde-fous
+DÉTERMINISTES, autour du modèle :
+
+| Défaut de B | Correctif | Où |
+|---|---|---|
+| Résultats variables d'un run à l'autre | `temperature 0.0` + **seed fixe** → runs reproductibles | `llm_client.py` |
+| Plantages Ollama « token repeat limit » | `repeat_penalty` → fin des boucles de tokens | `llm_client.py` |
+| Faux positif SQLi à 100 % sur requête paramétrée | garde-fou : placeholder sans concaténation → confiance ≤ 15 % | `verify_findings` |
+| Mauvais numéro de ligne → faille intestable | **relocalisation par l'extrait de code** (si unique) | `verify_findings` |
+| B confond « vient de l'utilisateur » et « concaténé » | section « motifs SÛRS » dans le prompt | `build_user_prompt` |
+
+Résultat, même cible `target3`, après ces correctifs (run **déterministe**,
+identique à chaque exécution) : la requête paramétrée tombe à 15 % et C la
+rejette, le XSS est retrouvé et confirmé, la command-injection — que B situait
+20 lignes trop bas — est **relocalisée** puis confirmée. **5 failles
+confirmées** au lieu de 4, sans aucun run « au hasard ».
+
+Ces garde-fous ne rendent pas B infaillible (il se trompe encore de ligne et
+surévalue sa confiance) : ils transforment ses erreurs prévisibles en bruit
+rattrapable, et C reste le juge final par la preuve.
+
 ## Dashboard temps réel
 
 Le dashboard **pilote et affiche** les trois cerveaux depuis une page web,

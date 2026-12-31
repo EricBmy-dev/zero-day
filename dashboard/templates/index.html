@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>zeroday-lab — dashboard</title>
+<style>
+  :root {
+    --bg: #0b0e14; --panel: #11151d; --border: #232a38;
+    --text: #d8dee9; --dim: #6b7688; --accent: #5eb3ff;
+    --suspect: #f0b429; --confirmed: #ff5c5c; --falsepos: #4c566a;
+    --done: #3fb950; --error: #ff5c5c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    background: var(--bg); color: var(--text); margin: 0;
+    font-family: -apple-system, system-ui, sans-serif;
+  }
+  header {
+    display: flex; align-items: center; gap: 1rem;
+    padding: .9rem 1.2rem; border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  header h1 { font-size: 1.05rem; margin: 0; font-weight: 600; }
+  header .sub { color: var(--dim); font-size: .8rem; }
+  .spacer { flex: 1; }
+  #status-badge {
+    padding: .25rem .7rem; border-radius: 999px; font-size: .8rem;
+    border: 1px solid var(--border); background: #1a2030;
+  }
+  #status-badge[data-s="en_cours"] { color: var(--accent); border-color: var(--accent); }
+  #status-badge[data-s="terminé"] { color: var(--done); border-color: var(--done); }
+  #status-badge[data-s="erreur"], #status-badge[data-s="arrêté"] { color: var(--error); border-color: var(--error); }
+  label { font-size: .85rem; color: var(--dim); display: flex; align-items: center; gap: .35rem; }
+  input[type=text] {
+    background: #1a2030; border: 1px solid var(--border); color: var(--text);
+    border-radius: 6px; padding: .3rem .5rem; font-size: .85rem; width: 9rem;
+  }
+  button {
+    background: var(--accent); color: #06111f; border: none; border-radius: 6px;
+    padding: .45rem 1rem; font-weight: 600; cursor: pointer; font-size: .85rem;
+  }
+  button#stop-btn { background: #2a1920; color: var(--error); border: 1px solid var(--error); }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+
+  main { display: grid; grid-template-columns: 1fr 1fr; gap: 0; height: calc(100vh - 62px); }
+  section { overflow-y: auto; padding: 1rem; }
+  #findings { border-right: 1px solid var(--border); }
+  #terminal {
+    background: #05070b; font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: .78rem; line-height: 1.5; white-space: pre-wrap; word-break: break-all;
+  }
+  #terminal .line { padding: .05rem 0; }
+  #terminal .lvl-error { color: var(--error); }
+  #terminal .lvl-debug { color: var(--dim); }
+  #terminal .lvl-done { color: var(--done); font-weight: 600; }
+
+  .card {
+    border: 1px solid var(--border); border-left-width: 4px; border-radius: 8px;
+    padding: .6rem .8rem; margin-bottom: .6rem; background: var(--panel);
+    font-size: .85rem; animation: fadein .25s ease-out;
+  }
+  @keyframes fadein { from { opacity: 0; transform: translateY(-3px);} to { opacity: 1; transform: none;} }
+  .card .meta { color: var(--dim); font-size: .72rem; margin-bottom: .25rem; text-transform: uppercase; letter-spacing: .03em; }
+  .card .body { color: var(--text); }
+  .card.section { border-left-color: var(--dim); background: transparent; color: var(--dim); font-size: .78rem; padding: .3rem .8rem; }
+  .card.suspect { border-left-color: var(--suspect); }
+  .card.reasoner_finding { border-left-color: var(--accent); }
+  .card.verdict-confirmed { border-left-color: var(--confirmed); background: #1f1012; }
+  .card.verdict-falsepos { border-left-color: var(--falsepos); opacity: .7; }
+  .card.verdict-untestable { border-left-color: var(--suspect); opacity: .8; }
+  .card.system { border-left-color: var(--accent); font-size: .8rem; }
+  .badge { display: inline-block; padding: .05rem .4rem; border-radius: 4px; font-size: .68rem; font-weight: 700; margin-right: .4rem; }
+  .badge.fuzzer { background: #3a2e12; color: var(--suspect); }
+  .badge.reasoner { background: #12263a; color: var(--accent); }
+  .badge.validator { background: #2a1920; color: var(--confirmed); }
+  .empty-hint { color: var(--dim); font-size: .85rem; padding: 2rem 1rem; text-align: center; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>🔬 zeroday-lab</h1>
+  <span class="sub">dashboard de recherche — 100% local</span>
+  <div class="spacer"></div>
+  <label><input type="checkbox" id="include-reasoner"> inclure le cerveau B (LLM)</label>
+  <input type="text" id="model-input" value="qwen2.5-coder" title="modèle Ollama">
+  <button id="start-btn">▶ Démarrer le scan</button>
+  <button id="stop-btn" disabled>■ Arrêter</button>
+  <span id="status-badge" data-s="inactif">inactif</span>
+</header>
+
+<main>
+  <section id="findings">
+    <div class="empty-hint">Les trouvailles d'A, B et C apparaîtront ici en direct.</div>
+  </section>
+  <section id="terminal"></section>
+</main>
+
+<script>
+const findingsEl = document.getElementById('findings');
+const terminalEl = document.getElementById('terminal');
+const statusBadge = document.getElementById('status-badge');
+const startBtn = document.getElementById('start-btn');
+const stopBtn = document.getElementById('stop-btn');
+let gotFirstFinding = false;
+
+function escapeHtml(s) {
+  return (s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function stageBadge(stage) {
+  const labels = {fuzzer: 'A · fuzzer', reasoner: 'B · raisonneur', validator: 'C · validateur'};
+  const cls = stage in labels ? stage : '';
+  return cls ? `<span class="badge ${cls}">${labels[stage]}</span>` : '';
+}
+
+function addTerminalLine(ev) {
+  const div = document.createElement('div');
+  div.className = 'line lvl-' + ev.level;
+  div.textContent = ev.text;
+  terminalEl.appendChild(div);
+  terminalEl.scrollTop = terminalEl.scrollHeight;
+}
+
+function addFindingCard(cls, html) {
+  if (!gotFirstFinding) {
+    findingsEl.innerHTML = '';
+    gotFirstFinding = true;
+  }
+  const div = document.createElement('div');
+  div.className = 'card ' + cls;
+  div.innerHTML = html;
+  findingsEl.appendChild(div);
+  findingsEl.scrollTop = findingsEl.scrollHeight;
+}
+
+function renderEvent(ev) {
+  addTerminalLine(ev);
+
+  if (ev.level === 'section') {
+    addFindingCard('section', `${stageBadge(ev.stage)} ${escapeHtml(ev.text.replace(/={2,}/g, '').trim())}`);
+  } else if (ev.level === 'suspect') {
+    addFindingCard('suspect',
+      `<div class="meta">${stageBadge(ev.stage)} soupçon · ${escapeHtml(ev.type)} · confiance ${escapeHtml(ev.conf)}%</div>
+       <div class="body">param <code>${escapeHtml(ev.param)}</code>, payload ${escapeHtml(ev.payload)}</div>`);
+  } else if (ev.level === 'reasoner_finding') {
+    const flagLabel = {'✓': 'fiable', '?': 'suspect (incohérent)', '≈': 'ligne absente'}[ev.flag] || ev.flag;
+    addFindingCard('reasoner_finding',
+      `<div class="meta">${stageBadge(ev.stage)} ligne ${escapeHtml(ev.line)} · ${escapeHtml(ev.type)} · conf ${escapeHtml(ev.conf)}% · ${flagLabel}</div>
+       <div class="body">${escapeHtml(ev.reasoning)}</div>`);
+  } else if (ev.level === 'verdict') {
+    const isConfirmed = ev.verdict === 'FAILLE CONFIRMÉE';
+    const isUntestable = ev.verdict === 'NON TESTABLE';
+    const cls = isConfirmed ? 'verdict-confirmed' : (isUntestable ? 'verdict-untestable' : 'verdict-falsepos');
+    const icon = isConfirmed ? '🔴' : (isUntestable ? '❓' : '⚪');
+    addFindingCard(cls,
+      `<div class="meta">${stageBadge(ev.stage)} ${icon} ${escapeHtml(ev.verdict)}</div>
+       <div class="body">${escapeHtml(ev.reasoning)}</div>`);
+  } else if (ev.stage === 'system') {
+    addFindingCard('system', escapeHtml(ev.text));
+  }
+  // les autres niveaux (info, debug, done, error "bruts") restent visibles
+  // uniquement dans le panneau terminal, pour ne pas noyer les trouvailles.
+}
+
+function setStatus(s) {
+  statusBadge.textContent = s;
+  statusBadge.dataset.s = s;
+  const running = s === 'en_cours';
+  startBtn.disabled = running;
+  stopBtn.disabled = !running;
+}
+
+const es = new EventSource('/events');
+es.onmessage = (e) => renderEvent(JSON.parse(e.data));
+
+async function refreshStatus() {
+  try {
+    const r = await fetch('/status');
+    const data = await r.json();
+    setStatus(data.status);
+  } catch (e) { /* le serveur redémarre peut-être, on retente plus tard */ }
+}
+refreshStatus();
+setInterval(refreshStatus, 2000);
+
+startBtn.addEventListener('click', async () => {
+  gotFirstFinding = false;
+  findingsEl.innerHTML = '<div class="empty-hint">Scan en cours…</div>';
+  terminalEl.innerHTML = '';
+  setStatus('en_cours');
+  const r = await fetch('/start', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      include_reasoner: document.getElementById('include-reasoner').checked,
+      model: document.getElementById('model-input').value,
+    }),
+  });
+  if (!r.ok) { const d = await r.json(); alert(d.error || 'Erreur au démarrage.'); refreshStatus(); }
+});
+
+stopBtn.addEventListener('click', async () => {
+  await fetch('/stop', {method: 'POST'});
+  refreshStatus();
+});
+</script>
+</body>
+</html>

@@ -27,7 +27,11 @@ zeroday-lab/
 │   ├── reasoner.py      #    [B] raisonnement LLM local
 │   └── validator.py     #    [C] validateur de preuve  ← on est ici
 │
-├── dashboard/           # 📊 tableau de bord temps réel            — à venir
+├── dashboard/           # 📊 tableau de bord temps réel  ← on est ici
+│   ├── server.py        #    serveur Flask + orchestration + SSE
+│   ├── log_parser.py    #    traduit les logs en événements structurés
+│   └── templates/       #    page du dashboard (vanilla JS, EventSource)
+│
 ├── data/                # résultats (JSON) + base de la cible
 └── scripts/run_lab.sh   # lance cible + fuzzer d'un coup
 ```
@@ -144,9 +148,44 @@ Résultats dans `data/findings_validated.json`.
 > suspecté quelque part dans le code). Piste d'amélioration : apprendre au
 > raisonneur à associer une ligne de code à la route Flask qui l'exécute.
 
+## Dashboard temps réel
+
+Le dashboard **pilote et affiche** les trois cerveaux depuis une page web,
+en direct — pas besoin d'ouvrir trois terminaux. Il tourne sur un port séparé
+(7000) de la cible (8000) : c'est un programme externe qui observe et
+démarre la cible, exactement comme le ferait un humain.
+
+```bash
+python dashboard/server.py
+# -> http://127.0.0.1:7000
+```
+
+Ouvrir cette adresse dans un navigateur, cocher éventuellement "inclure le
+cerveau B (LLM)" (nécessite Ollama lancé), puis cliquer sur **Démarrer le
+scan**. Le dashboard :
+
+1. démarre la cible toute seule (ou réutilise celle déjà lancée sur :8000) ;
+2. lance le fuzzer, puis — si coché — le raisonneur, puis le validateur,
+   chacun en sous-processus ;
+3. diffuse **chaque ligne** de leur sortie en direct au navigateur via
+   Server-Sent Events (`EventSource`, aucune dépendance supplémentaire) ;
+4. range les lignes reconnues (soupçons, verdicts) en cartes dans le panneau
+   "trouvailles", et garde tout, brut, dans le panneau "terminal" à droite.
+
+Le bouton **Arrêter** tue le scan en cours (sous-processus + cible, si c'est
+le dashboard qui l'avait démarrée) à tout moment.
+
+> Techniquement : `dashboard/server.py` ne modifie ni ne réécrit les trois
+> cerveaux — il les lance tels quels en ligne de commande et lit leur sortie
+> standard ligne par ligne. `log_parser.py` reconnaît par expressions
+> régulières les formats de lignes déjà produits par `fuzzer.py`,
+> `reasoner.py` et `validator.py` pour les transformer en événements
+> structurés ; une ligne non reconnue reste visible telle quelle dans le
+> terminal, rien n'est perdu.
+
 ## Statut
 
 - [x] Phase 1 : architecture + cible + fuzzer (partie A)
 - [x] Partie B : raisonnement LLM local (Ollama / CodeLlama, qwen2.5-coder)
 - [x] Partie C : validateur de preuve
-- [ ] Dashboard temps réel
+- [x] Dashboard temps réel

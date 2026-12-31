@@ -127,27 +127,52 @@
   #terminal .lvl-debug { color: #5e6279; }
   #terminal .lvl-done { color: #5ed9a3; font-weight: 600; }
 
-  /* ---------- finding cards ---------- */
+  /* ---------- finding cards ----------
+     Neutre par défaut (fond blanc) : la couleur ne sert qu'à la bordure
+     gauche + la puce d'icône, jamais à un fond teinté qui "crie". La
+     hiérarchie se fait par la TAILLE et le POIDS, pas par la couleur :
+     une faille confirmée est grande, ouverte, en gras ; un simple soupçon
+     est une ligne compacte, repliée, qu'on ouvre seulement si besoin. */
   .card {
     border: 1px solid var(--border-soft); border-left-width: 3px; border-radius: 9px;
-    padding: .65rem .85rem; margin-bottom: .55rem; background: var(--surface);
-    font-size: .84rem; line-height: 1.45; animation: slidein .28s cubic-bezier(.16,1,.3,1);
-    box-shadow: var(--shadow-sm);
+    margin-bottom: .45rem; background: var(--surface);
+    animation: slidein .28s cubic-bezier(.16,1,.3,1); box-shadow: var(--shadow-sm);
+    overflow: hidden;
   }
   @keyframes slidein { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
-  .card .meta { color: var(--text-faint); font-size: .7rem; margin-bottom: .3rem; text-transform: uppercase; letter-spacing: .04em; font-weight: 700; display: flex; align-items: center; gap: .4rem; }
-  .card .body { color: var(--text); }
-  .card .body code { background: var(--accent-soft); color: var(--accent); padding: .05rem .35rem; border-radius: 4px; font-size: .82em; }
 
-  .card.section { border: none; border-bottom: 1px solid var(--border-soft); border-radius: 0; background: transparent; color: var(--text-faint); font-size: .74rem; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; padding: .5rem .2rem; margin: .4rem 0 .3rem; box-shadow: none; }
-  .card.suspect { border-left-color: var(--suspect); background: var(--suspect-bg); }
-  .card.reasoner_finding { border-left-color: var(--accent); background: var(--accent-soft); }
-  .card.verdict-confirmed { border-left-color: var(--confirmed); background: var(--confirmed-bg); }
-  .card.verdict-falsepos { border-left-color: var(--falsepos); background: var(--falsepos-bg); opacity: .85; }
-  .card.verdict-untestable { border-left-color: var(--untestable); background: var(--untestable-bg); }
-  .card.system { border-left-color: var(--text-faint); background: transparent; box-shadow: none; color: var(--text-dim); font-size: .8rem; }
+  details.card summary { list-style: none; cursor: pointer; padding: .55rem .75rem; display: flex; align-items: center; gap: .5rem; }
+  details.card summary::-webkit-details-marker { display: none; }
+  details.card summary::after { content: "›"; margin-left: auto; color: var(--text-faint); font-size: 1rem; transform: rotate(90deg); transition: transform .15s; flex-shrink: 0; }
+  details.card[open] summary::after { transform: rotate(-90deg); }
+  details.card .body { padding: 0 .75rem .7rem 2rem; color: var(--text); font-size: .83rem; line-height: 1.5; }
+  details.card .body code { background: var(--accent-soft); color: var(--accent); padding: .05rem .35rem; border-radius: 4px; font-size: .82em; }
 
-  .badge { display: inline-flex; align-items: center; padding: .1rem .45rem; border-radius: 5px; font-size: .66rem; font-weight: 800; letter-spacing: .02em; }
+  .icon-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+  .card-title { font-size: .82rem; color: var(--text); font-weight: 500; }
+  .card-title b { font-weight: 700; }
+  .card-sub { color: var(--text-faint); font-size: .72rem; font-weight: 600; white-space: nowrap; }
+
+  .card.suspect { border-left-color: var(--suspect); }
+  .card.suspect .icon-dot { background: var(--suspect); }
+  .card.reasoner_finding { border-left-color: var(--accent); }
+  .card.reasoner_finding .icon-dot { background: var(--accent); }
+
+  /* verdicts confirmés : gros, ouverts d'office, impossibles à rater */
+  .card.verdict-confirmed { border-left-width: 4px; border-left-color: var(--confirmed); box-shadow: var(--shadow-md); }
+  .card.verdict-confirmed summary { padding: .75rem .9rem; }
+  .card.verdict-confirmed .card-title { font-size: .9rem; font-weight: 700; color: var(--confirmed); }
+  .card.verdict-confirmed .body { font-size: .86rem; padding: 0 .9rem .85rem 2.15rem; }
+
+  .card.verdict-falsepos { border-left-color: var(--falsepos); opacity: .8; }
+  .card.verdict-falsepos .icon-dot { background: var(--falsepos); }
+  .card.verdict-untestable { border-left-color: var(--untestable); }
+  .card.verdict-untestable .icon-dot { background: var(--untestable); }
+
+  .card.section { border: none; border-bottom: 1px solid var(--border-soft); border-radius: 0; background: transparent; color: var(--text-faint); font-size: .72rem; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; padding: .5rem .15rem; margin: .5rem 0 .35rem; box-shadow: none; }
+  .card.system { border: none; background: transparent; box-shadow: none; color: var(--text-dim); font-size: .78rem; padding: .15rem .15rem; margin-bottom: .3rem; }
+
+  .badge { display: inline-flex; align-items: center; padding: .08rem .4rem; border-radius: 5px; font-size: .64rem; font-weight: 800; letter-spacing: .02em; flex-shrink: 0; }
   .badge.fuzzer { background: #fdf0d5; color: #b4690e; }
   .badge.reasoner { background: #e4e5fd; color: #4c50e0; }
   .badge.validator { background: #fbdfe0; color: #c22a30; }
@@ -226,44 +251,71 @@ function addTerminalLine(ev) {
   terminalEl.scrollTop = terminalEl.scrollHeight;
 }
 
-function addFindingCard(cls, html) {
+function scrollFindings() {
+  findingsEl.scrollTop = findingsEl.scrollHeight;
+}
+
+function ensureFirstCard() {
   if (!gotFirstFinding) {
     findingsEl.innerHTML = '';
     gotFirstFinding = true;
   }
+}
+
+// Carte simple, non repliable : pour les séparateurs de section et les
+// messages système. Pas de détail à masquer, donc pas de <details>.
+function addPlainCard(cls, html) {
+  ensureFirstCard();
   const div = document.createElement('div');
   div.className = 'card ' + cls;
   div.innerHTML = html;
   findingsEl.appendChild(div);
-  findingsEl.scrollTop = findingsEl.scrollHeight;
+  scrollFindings();
+}
+
+// Carte repliable : un résumé d'une ligne toujours visible, le détail
+// (raisonnement complet) replié par défaut — sauf pour une faille
+// confirmée, qui s'ouvre d'office tant c'est le résultat qui compte.
+function addCollapsibleCard(cls, summaryHtml, bodyHtml, open) {
+  ensureFirstCard();
+  const details = document.createElement('details');
+  details.className = 'card ' + cls;
+  if (open) details.open = true;
+  details.innerHTML = `<summary>${summaryHtml}</summary><div class="body">${bodyHtml}</div>`;
+  findingsEl.appendChild(details);
+  scrollFindings();
 }
 
 function renderEvent(ev) {
   addTerminalLine(ev);
 
   if (ev.level === 'section') {
-    addFindingCard('section', `${stageBadge(ev.stage)} ${escapeHtml(ev.text.replace(/={2,}/g, '').trim())}`);
+    addPlainCard('section', `${stageBadge(ev.stage)} ${escapeHtml(ev.text.replace(/={2,}/g, '').trim())}`);
   } else if (ev.level === 'suspect') {
     countSuspect++; statSuspectN.textContent = countSuspect;
-    addFindingCard('suspect',
-      `<div class="meta">${stageBadge(ev.stage)} soupçon · ${escapeHtml(ev.type)} · confiance ${escapeHtml(ev.conf)}%</div>
-       <div class="body">param <code>${escapeHtml(ev.param)}</code>, payload ${escapeHtml(ev.payload)}</div>`);
+    addCollapsibleCard('suspect',
+      `<span class="icon-dot"></span>${stageBadge(ev.stage)}
+       <span class="card-title">soupçon <b>${escapeHtml(ev.type)}</b> sur <code>${escapeHtml(ev.param)}</code></span>
+       <span class="card-sub">${escapeHtml(ev.conf)}%</span>`,
+      `payload : ${escapeHtml(ev.payload)}`, false);
   } else if (ev.level === 'reasoner_finding') {
     const flagLabel = {'✓': 'fiable', '?': 'suspect (incohérent)', '≈': 'ligne absente'}[ev.flag] || ev.flag;
-    addFindingCard('reasoner_finding',
-      `<div class="meta">${stageBadge(ev.stage)} ligne ${escapeHtml(ev.line)} · ${escapeHtml(ev.type)} · conf ${escapeHtml(ev.conf)}% · ${flagLabel}</div>
-       <div class="body">${escapeHtml(ev.reasoning)}</div>`);
+    addCollapsibleCard('reasoner_finding',
+      `<span class="icon-dot"></span>${stageBadge(ev.stage)}
+       <span class="card-title">L${escapeHtml(ev.line)} · <b>${escapeHtml(ev.type)}</b> · ${flagLabel}</span>
+       <span class="card-sub">${escapeHtml(ev.conf)}%</span>`,
+      escapeHtml(ev.reasoning), false);
   } else if (ev.level === 'verdict') {
     const isConfirmed = ev.verdict === 'FAILLE CONFIRMÉE';
     const isUntestable = ev.verdict === 'NON TESTABLE';
     const cls = isConfirmed ? 'verdict-confirmed' : (isUntestable ? 'verdict-untestable' : 'verdict-falsepos');
-    const icon = isConfirmed ? '🔴' : (isUntestable ? '❓' : '⚪');
     if (isConfirmed) { countConfirmed++; statConfirmedN.textContent = countConfirmed; }
-    addFindingCard(cls,
-      `<div class="meta">${stageBadge(ev.stage)} ${icon} ${escapeHtml(ev.verdict)}</div>
-       <div class="body">${escapeHtml(ev.reasoning)}</div>`);
+    addCollapsibleCard(cls,
+      `<span class="icon-dot"></span>${stageBadge(ev.stage)}
+       <span class="card-title">${escapeHtml(ev.verdict)}</span>`,
+      escapeHtml(ev.reasoning), isConfirmed);
   } else if (ev.stage === 'system') {
-    addFindingCard('system', escapeHtml(ev.text));
+    addPlainCard('system', escapeHtml(ev.text));
   }
   // les autres niveaux (info, debug, done, error "bruts") restent visibles
   // uniquement dans le panneau terminal, pour ne pas noyer les trouvailles.

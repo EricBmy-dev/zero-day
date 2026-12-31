@@ -24,8 +24,8 @@ zeroday-lab/
 │   ├── targets.py       #    [A] carte des points d'injection
 │   ├── fuzzer.py        #    [A] moteur de fuzzing
 │   ├── llm_client.py    #    [B] client du LLM local (Ollama)
-│   ├── reasoner.py      #    [B] raisonnement LLM local  ← on est ici
-│   └── validator.py     #    [C] validateur de preuve             — à venir
+│   ├── reasoner.py      #    [B] raisonnement LLM local
+│   └── validator.py     #    [C] validateur de preuve  ← on est ici
 │
 ├── dashboard/           # 📊 tableau de bord temps réel            — à venir
 ├── data/                # résultats (JSON) + base de la cible
@@ -102,9 +102,51 @@ du modèle.
 > fichier). `qwen2.5-coder:7b` donne souvent de meilleurs résultats que
 > `codellama` sur l'analyse de sécurité, pour une taille comparable.
 
+## Partie C — le validateur (preuve de concept)
+
+Un soupçon de A ou B n'est pas une preuve. Le cerveau C prend les soupçons du
+fuzzer (qui donne un emplacement runtime précis : méthode/URL/paramètre) et,
+pour chaque type de faille qu'il sait tester, forge **lui-même** un payload de
+démonstration non destructif, l'envoie à la cible, et tranche :
+**FAILLE CONFIRMÉE**, **FAUX POSITIF** ou **NON TESTABLE** — toujours avec la
+preuve brute (requêtes/réponses) à l'appui.
+
+Méthodes de preuve :
+- **SQLi** : preuve *booléenne*, sans connaître le schéma de la base — un
+  payload toujours-vrai (`' OR '1'='1' -- `) et un payload toujours-faux
+  (`' AND '1'='2' -- `) doivent produire des réponses nettement différentes.
+- **XSS** : le payload (avec un marqueur unique) doit ressortir **tel quel**,
+  non échappé, dans le HTML renvoyé.
+- **Authentification cassée** : contrôle **systématique**, indépendant des
+  soupçons de A et B (comme le ferait un chercheur humain) — on force le
+  cookie de session à un petit identifiant SANS s'être jamais connecté, pour
+  voir si l'appli lui fait confiance sans le vérifier.
+
+Lancer le labo complet (cible + fuzzer), puis le validateur :
+
+```bash
+bash scripts/run_lab.sh
+python target/app.py &            # relancer la cible (le script l'a arrêtée)
+python agent/validator.py --url http://127.0.0.1:8000
+```
+
+Tester les sondes seules, sur une mini-cible jetable (sans dépendre du labo) :
+
+```bash
+python agent/validator.py --self-test
+```
+
+Résultats dans `data/findings_validated.json`.
+
+> ⚠️ Limite actuelle : seul le fuzzer (A) alimente le validateur en cibles de
+> test, car lui seul connaît la route/le paramètre exact. Le raisonneur (B)
+> ne sert aujourd'hui que de corroboration textuelle (même type de faille
+> suspecté quelque part dans le code). Piste d'amélioration : apprendre au
+> raisonneur à associer une ligne de code à la route Flask qui l'exécute.
+
 ## Statut
 
 - [x] Phase 1 : architecture + cible + fuzzer (partie A)
-- [x] Partie B : raisonnement LLM local (Ollama / CodeLlama)
-- [ ] Partie C : validateur de preuve
+- [x] Partie B : raisonnement LLM local (Ollama / CodeLlama, qwen2.5-coder)
+- [x] Partie C : validateur de preuve
 - [ ] Dashboard temps réel

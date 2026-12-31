@@ -274,12 +274,23 @@ def verify_findings(raw_findings, file_lines, rel_path, model_name):
     return out
 
 
+def dedupe(findings):
+    """Une seule trouvaille par (fichier, ligne, type) : la plus sûre.
+    Les blocs se chevauchent, une même faille peut être signalée deux fois."""
+    best = {}
+    for f in findings:
+        key = (f.file, f.line, f.type)
+        if key not in best or f.confidence > best[key].confidence:
+            best[key] = f
+    return list(best.values())
+
+
 # ---------------------------------------------------------------------------
 # Le raisonneur
 # ---------------------------------------------------------------------------
 class Reasoner:
     def __init__(self, client, source_dir=DEFAULT_SOURCE, verbose=True,
-                 max_lines=120):
+                 max_lines=50):
         self.client = client
         self.source_dir = source_dir
         self.verbose = verbose
@@ -336,6 +347,7 @@ class Reasoner:
                   f"« {self.client.model} »")
         for path in files:
             self.analyze_file(path)
+        self.findings = dedupe(self.findings)
         self._log(f"\n[reasoner] terminé : {len(self.findings)} faille(s) suspectée(s)")
         return self.findings
 
@@ -396,6 +408,7 @@ def self_test():
     assert verified[1].confidence < 0.7       # confiance réduite car ligne absente
     assert verified[2].verified is True and verified[2].snippet_match is False
     assert verified[2].confidence < 0.9       # confiance réduite car snippet incohérent
+    assert len(dedupe(verified + verified)) == len(verified)
     print("\n[self-test] OK — le parsing tolérant et la vérification fonctionnent.")
 
 
@@ -408,7 +421,7 @@ def main():
     parser.add_argument("--host", default="http://localhost:11434")
     parser.add_argument("--source", default=DEFAULT_SOURCE)
     parser.add_argument("--out", default=DEFAULT_OUT)
-    parser.add_argument("--max-lines", type=int, default=120,
+    parser.add_argument("--max-lines", type=int, default=50,
                         help="lignes par bloc envoyé au modèle (réduis si le "
                              "modèle plante sur de gros blocs)")
     parser.add_argument("--self-test", action="store_true",

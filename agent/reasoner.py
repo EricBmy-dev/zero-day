@@ -165,6 +165,22 @@ concaténation) et sont donc faciles à rater en lisant vite :
      SANS vérification de signature ni de session serveur ?
      -> signale "broken-auth", même si le code est bien écrit.
 
+Deux exemples de ce genre de faille SANS syntaxe suspecte, avec la réponse
+attendue (dans un autre fichier que celui ci-dessous, juste pour montrer le
+principe) :
+
+Exemple 1 — template :
+  12| <p>{{{{ comment['body'] | safe }}}}</p>
+Réponse attendue :
+  {{"findings": [{{"line": 12, "type": "xss", "snippet": "<p>{{{{ comment['body'] | safe }}}}</p>", "reasoning": "le filtre | safe désactive l'échappement automatique de Jinja2 : si comment['body'] vient d'un utilisateur, son HTML/JS s'exécute tel quel chez les autres visiteurs", "confidence": 0.85}}]}}
+
+Exemple 2 — route Flask :
+  40| def get_current_account():
+  41|     account_id = request.cookies.get("account_id")
+  42|     return db.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+Réponse attendue :
+  {{"findings": [{{"line": 42, "type": "broken-auth", "snippet": "return db.execute(\\"SELECT * FROM accounts WHERE id = ?\\", (account_id,)).fetchone()", "reasoning": "account_id vient directement d'un cookie non signé : n'importe qui peut changer ce cookie pour se faire passer pour un autre compte, sans mot de passe ni session serveur", "confidence": 0.85}}]}}
+
 Pour CHAQUE vulnérabilité trouvée, donne un objet avec :
   "line"       : le numéro de ligne exact (entier) affiché à gauche
   "type"       : un des identifiants de la liste ci-dessus

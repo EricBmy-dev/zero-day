@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block body %}
+  <h2>Livre d'or</h2>
+  <form method="post" action="/guestbook">
+    <p><input name="content" placeholder="ton message" style="width:70%"></p>
+    <button>Publier</button>
+  </form>
+  <hr>
+  {% for m in messages %}
+    <div class="card">
+      <strong>{{ m['author'] }}</strong> a écrit :<br>
+      {{ m['content'] | safe }}
+    </div>
+  {% endfor %}
+{% endblock %}

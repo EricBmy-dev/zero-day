@@ -1,1 +1,110 @@
-# zero-day
+# zeroday-lab
+
+Laboratoire local de recherche en sécurité offensive **défensive**.
+Objectif : une IA autonome qui lit du code, comprend sa logique, découvre des
+failles et les prouve — **uniquement sur du code à moi, en local, hors ligne**.
+
+> ⚠️ **Règle d'or.** Tout ici est 100 % local (`127.0.0.1`). On ne teste que
+> notre propre cible volontairement vulnérable. Jamais un site réel, jamais le
+> réseau de quelqu'un d'autre. But : trouver les failles pour les corriger.
+
+## Architecture
+
+```
+zeroday-lab/
+├── target/              # 🎯 LA CIBLE : appli web vulnérable (à hacker)
+│   ├── app.py           #    serveur Flask (MiniSocial)
+│   ├── db.py            #    couche SQLite
+│   ├── schema.sql       #    données de départ
+│   └── templates/       #    pages HTML
+│
+├── agent/               # 🤖 L'AGENT CHERCHEUR
+│   ├── payloads.py      #    [A] bibliothèque d'entrées bizarres
+│   ├── detectors.py     #    [A] détecteurs d'anomalies
+│   ├── targets.py       #    [A] carte des points d'injection
+│   ├── fuzzer.py        #    [A] moteur de fuzzing
+│   ├── llm_client.py    #    [B] client du LLM local (Ollama)
+│   ├── reasoner.py      #    [B] raisonnement LLM local  ← on est ici
+│   └── validator.py     #    [C] validateur de preuve             — à venir
+│
+├── dashboard/           # 📊 tableau de bord temps réel            — à venir
+├── data/                # résultats (JSON) + base de la cible
+└── scripts/run_lab.sh   # lance cible + fuzzer d'un coup
+```
+
+Les 3 "cerveaux" de l'agent (plan global) :
+- **A — Fuzzing intelligent** : parle HTTP à la cible, repère les réactions anormales.
+- **B — Raisonnement LLM local** : lit le code source et suspecte des failles.
+- **C — Validateur** : forge une preuve et confirme FAILLE ou FAUX POSITIF.
+
+## Installation
+
+```bash
+cd zeroday-lab
+python -m venv .venv
+source .venv/bin/activate        # Windows : .venv\Scripts\activate
+pip install -r requirements.txt
+```
+
+## Lancer
+
+Tout d'un coup :
+
+```bash
+bash scripts/run_lab.sh
+```
+
+Ou manuellement, dans deux terminaux :
+
+```bash
+# Terminal 1 : la cible
+python target/app.py            # -> http://127.0.0.1:5000
+
+# Terminal 2 : le fuzzer
+python agent/fuzzer.py --url http://127.0.0.1:5000
+```
+
+Les failles suspectées sont écrites dans `data/findings_fuzzer.json`.
+
+## Partie B — raisonnement LLM local (lecture de code)
+
+Le cerveau B lit le code source et suspecte des failles que le fuzzer ne peut
+pas voir (ex: logique d'authentification cassée). Il utilise un modèle **local
+et gratuit** via [Ollama](https://ollama.com) — aucune API payante.
+
+Préparer Ollama (une seule fois) :
+
+```bash
+# 1. installer Ollama depuis https://ollama.com
+# 2. télécharger un modèle de code (~4 Go, tourne sur CPU)
+ollama pull codellama            # ou : qwen2.5-coder, mistral
+# 3. démarrer le serveur local
+ollama serve
+```
+
+Lancer l'audit de code :
+
+```bash
+python agent/reasoner.py --model codellama
+```
+
+Tester le pipeline SANS Ollama (lecture, découpage, parsing, vérification) :
+
+```bash
+python agent/reasoner.py --self-test
+```
+
+Résultats dans `data/findings_reasoner.json`. Chaque trouvaille est **vérifiée**
+(le numéro de ligne cité existe-t-il vraiment ?) pour limiter les hallucinations
+du modèle.
+
+> 💡 Sur CPU, un petit modèle est plus lent (quelques secondes à minutes par
+> fichier). `qwen2.5-coder:7b` donne souvent de meilleurs résultats que
+> `codellama` sur l'analyse de sécurité, pour une taille comparable.
+
+## Statut
+
+- [x] Phase 1 : architecture + cible + fuzzer (partie A)
+- [x] Partie B : raisonnement LLM local (Ollama / CodeLlama)
+- [ ] Partie C : validateur de preuve
+- [ ] Dashboard temps réel

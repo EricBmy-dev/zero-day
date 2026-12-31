@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block body %}
+  <h2>Bienvenue sur MiniSocial</h2>
+  {% if user %}
+    <p>Connecté en tant que <strong>{{ user['username'] }}</strong>.</p>
+  {% else %}
+    <p>Tu n'es pas connecté. <a href="/login">Se connecter</a></p>
+  {% endif %}
+  <p>Un petit réseau pour tester la plateforme. Cherche des membres,
+     laisse un message dans le livre d'or.</p>
+{% endblock %}

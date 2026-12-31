@@ -1,0 +1,304 @@
+"""
+CERVEAU B — raisonnement sur le CODE SOURCE par un LLM local.
+
+Différence fondamentale avec le fuzzer (cerveau A) :
+  - Le fuzzer parle à l'appli qui TOURNE et observe ses réactions (symptômes).
+  - Le raisonneur LIT le code À L'ARRÊT et comprend sa logique (causes).
+
+Le raisonneur trouve donc des choses invisibles au fuzzer : une vérification
+d'authentification manquante, un secret en dur, une logique contournable...
+car il n'y a aucun "crash" à observer, juste une intention de code erronée.
+
+Pipeline, fichier par fichier :
+  1. lire le fichier et numéroter ses lignes
+  2. le découper en morceaux qui tiennent dans la fenêtre du modèle
+  3. demander au LLM : "quelles failles, à quelle ligne, et pourquoi ?"
+  4. VÉRIFIER chaque réponse (la ligne existe-t-elle ? le code cité colle-t-il ?)
+  5. journaliser les failles suspectées dans data/findings_reasoner.json
+
+Usage :
+    python agent/reasoner.py --model codellama
+    python agent/reasoner.py --self-test      # teste le pipeline SANS Ollama
+"""
+
+import argparse
+import json
+import os
+from dataclasses import dataclass, asdict, field
+import time
+
+from llm_client import OllamaClient, OllamaError, parse_json_lenient
+
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_SOURCE = os.path.join(BASE_DIR, "..", "target")   # on audite la cible
+DEFAULT_OUT = os.path.join(BASE_DIR, "..", "data", "findings_reasoner.json")
+
+# Extensions de fichiers qu'on sait auditer. On ignore le reste (images, .db...).
+SOURCE_EXTENSIONS = (".py", ".html", ".js")
+
+# Taxonomie donnée au modèle : des définitions COURTES l'aident à bien classer.
+VULN_TAXONOMY = """\
+- sqli            : une entrée utilisateur est concaténée dans une requête SQL
+- xss             : une entrée utilisateur est insérée dans du HTML sans échappement
+- broken-auth     : contrôle d'identité/session absent, faible ou contournable
+                    (ex: cookie de session falsifiable, mot de passe mal vérifié,
+                     accès à des données d'autrui sans contrôle)
+- path-traversal  : un chemin de fichier est construit avec une entrée utilisateur
+- ssti            : une entrée utilisateur finit dans un template évalué
+- command-injection : une entrée utilisateur finit dans une commande système
+- hardcoded-secret: mot de passe, clé ou jeton écrit en dur dans le code"""
+
+
+SYSTEM_PROMPT = (
+    "Tu es un auditeur de sécurité applicative senior. Tu analyses du CODE "
+    "SOURCE et tu identifies les vulnérabilités réelles. Tu es rigoureux : tu "
+    "ne signales que ce que le code montre vraiment, et tu cites la ligne "
+    "exacte. Tu réponds UNIQUEMENT avec du JSON valide, sans aucun texte autour."
+)
+
+
+@dataclass
+class CodeFinding:
+    file: str
+    line: int
+    type: str
+    snippet: str          # le code que le modèle dit avoir vu
+    source_line: str      # la vraie ligne du fichier (vérification)
+    reasoning: str
+    confidence: float
+    verified: bool        # True si la ligne existe réellement dans le fichier
+    model: str
+    timestamp: float = field(default_factory=time.time)
+
+
+# ---------------------------------------------------------------------------
+# Étape 1 & 2 : lecture et découpage
+# ---------------------------------------------------------------------------
+def discover_files(source_dir):
+    """Liste récursivement les fichiers auditables sous source_dir."""
+    files = []
+    for root, _dirs, names in os.walk(source_dir):
+        for name in names:
+            if name.endswith(SOURCE_EXTENSIONS):
+                files.append(os.path.join(root, name))
+    return sorted(files)
+
+
+def chunk_numbered(lines, max_lines=120, overlap=15):
+    """Découpe une liste de lignes en morceaux qui se chevauchent légèrement.
+
+    Le chevauchement évite de "couper" une faille en deux entre deux morceaux.
+    Chaque morceau garde les VRAIS numéros de ligne (offset), indispensable
+    pour que le modèle cite une ligne vérifiable.
+    """
+    chunks = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        block = lines[i:i + max_lines]
+        start_line = i + 1                     # numérotation humaine (1-based)
+        numbered = "\n".join(
+            f"{start_line + k:4d}| {line}" for k, line in enumerate(block)
+        )
+        chunks.append((start_line, numbered))
+        if i + max_lines >= n:
+            break
+        i += max_lines - overlap
+    return chunks
+
+
+# ---------------------------------------------------------------------------
+# Étape 3 : construction du prompt
+# ---------------------------------------------------------------------------
+def build_user_prompt(rel_path, numbered_code):
+    return f"""\
+Analyse le fichier `{rel_path}` ci-dessous. Les numéros de ligne sont ajoutés
+en début de ligne (format « numéro| code »).
+
+Types de failles à rechercher :
+{VULN_TAXONOMY}
+
+Pour CHAQUE vulnérabilité trouvée, donne un objet avec :
+  "line"       : le numéro de ligne exact (entier) affiché à gauche
+  "type"       : un des identifiants de la liste ci-dessus
+  "snippet"    : le code exact de cette ligne
+  "reasoning"  : pourquoi c'est vulnérable, en une phrase
+  "confidence" : un nombre entre 0.0 et 1.0
+
+Réponds avec CE schéma, et rien d'autre :
+{{"findings": [ {{"line": 42, "type": "sqli", "snippet": "...", "reasoning": "...", "confidence": 0.8}} ]}}
+
+S'il n'y a aucune faille, réponds exactement : {{"findings": []}}
+
+Code :
+{numbered_code}
+"""
+
+
+# ---------------------------------------------------------------------------
+# Étape 4 : vérification des réponses du modèle
+# ---------------------------------------------------------------------------
+def verify_findings(raw_findings, file_lines, rel_path, model_name):
+    """Transforme les trouvailles brutes du modèle en CodeFinding vérifiés.
+
+    On se protège des hallucinations : numéro de ligne hors fichier, type
+    inconnu, champs manquants. Une trouvaille dont la ligne n'existe pas est
+    marquée verified=False (on la garde mais avec confiance réduite).
+    """
+    known_types = {t.split(":")[0].strip().strip("- ")
+                   for t in VULN_TAXONOMY.splitlines()}
+    out = []
+    for item in raw_findings:
+        if not isinstance(item, dict):
+            continue
+        try:
+            line = int(item.get("line", 0))
+        except (TypeError, ValueError):
+            line = 0
+
+        exists = 1 <= line <= len(file_lines)
+        source_line = file_lines[line - 1].strip() if exists else ""
+        vtype = str(item.get("type", "unknown")).strip()
+        confidence = float(item.get("confidence", 0.5) or 0.5)
+        if not exists:
+            confidence *= 0.5          # on se méfie d'une ligne inexistante
+        if vtype not in known_types:
+            vtype = "unknown"
+
+        out.append(CodeFinding(
+            file=rel_path,
+            line=line,
+            type=vtype,
+            snippet=str(item.get("snippet", ""))[:300],
+            source_line=source_line,
+            reasoning=str(item.get("reasoning", ""))[:500],
+            confidence=round(min(max(confidence, 0.0), 1.0), 2),
+            verified=exists,
+            model=model_name,
+        ))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Le raisonneur
+# ---------------------------------------------------------------------------
+class Reasoner:
+    def __init__(self, client, source_dir=DEFAULT_SOURCE, verbose=True):
+        self.client = client
+        self.source_dir = source_dir
+        self.verbose = verbose
+        self.findings = []
+
+    def analyze_file(self, path):
+        rel = os.path.relpath(path, os.path.join(BASE_DIR, ".."))
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+
+        self._log(f"\n--- Analyse de {rel} ({len(lines)} lignes) ---")
+        for start_line, numbered in chunk_numbered(lines):
+            user_prompt = build_user_prompt(rel, numbered)
+            try:
+                data = self.client.ask_json(SYSTEM_PROMPT, user_prompt)
+            except OllamaError as e:
+                self._log(f"  [!] erreur modèle sur le bloc @L{start_line} : {e}")
+                continue
+            raw = data.get("findings", []) if isinstance(data, dict) else []
+            verified = verify_findings(raw, lines, rel, self.client.model)
+            for f in verified:
+                flag = "✓" if f.verified else "≈"
+                self._log(f"  [{flag}] L{f.line} {f.type} (conf {f.confidence:.0%}) "
+                          f": {f.reasoning[:90]}")
+            self.findings.extend(verified)
+
+    def run(self):
+        files = discover_files(self.source_dir)
+        self._log(f"[reasoner] {len(files)} fichier(s) à auditer avec "
+                  f"« {self.client.model} »")
+        for path in files:
+            self.analyze_file(path)
+        self._log(f"\n[reasoner] terminé : {len(self.findings)} faille(s) suspectée(s)")
+        return self.findings
+
+    def save(self, path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump([asdict(f) for f in self.findings], fh,
+                      ensure_ascii=False, indent=2)
+        self._log(f"[reasoner] résultats écrits dans {path}")
+
+    def _log(self, msg):
+        if self.verbose:
+            print(msg)
+
+
+# ---------------------------------------------------------------------------
+# Auto-test SANS Ollama : prouve que lecture/découpage/parsing/vérif marchent
+# ---------------------------------------------------------------------------
+def self_test():
+    print("[self-test] pipeline SANS Ollama (réponse du modèle simulée)\n")
+
+    # 1. découpage + numérotation
+    sample = ["def login(u, p):",
+              "    q = \"SELECT * FROM users WHERE u='\" + u + \"'\"",
+              "    return db.execute(q)"]
+    chunks = chunk_numbered(sample, max_lines=120)
+    print("Bloc numéroté envoyé au modèle :")
+    print(chunks[0][1], "\n")
+
+    # 2. réponse JSON simulée (comme si codellama répondait), avec un piège :
+    #    une ligne 99 inexistante -> doit être marquée verified=False.
+    fake_raw = """Voici mon analyse :
+    {"findings": [
+      {"line": 2, "type": "sqli", "snippet": "q = ... + u + ...",
+       "reasoning": "entrée u concaténée dans la requête SQL", "confidence": 0.9},
+      {"line": 99, "type": "xss", "snippet": "inexistant",
+       "reasoning": "hallucination test", "confidence": 0.7}
+    ]}"""
+    data = parse_json_lenient(fake_raw)       # tolère le texte autour du JSON
+    verified = verify_findings(data["findings"], sample, "demo.py", "fake-model")
+
+    print("Trouvailles après vérification :")
+    for f in verified:
+        print(f"  verified={f.verified}  L{f.line}  {f.type}  conf={f.confidence}"
+              f"  | source={f.source_line!r}")
+    assert verified[0].verified is True and verified[1].verified is False
+    assert verified[1].confidence < 0.7      # confiance réduite car ligne absente
+    print("\n[self-test] OK — le parsing tolérant et la vérification fonctionnent.")
+
+
+# ---------------------------------------------------------------------------
+# Entrée CLI
+# ---------------------------------------------------------------------------
+def main():
+    parser = argparse.ArgumentParser(description="Raisonneur LLM local (partie B)")
+    parser.add_argument("--model", default="codellama")
+    parser.add_argument("--host", default="http://localhost:11434")
+    parser.add_argument("--source", default=DEFAULT_SOURCE)
+    parser.add_argument("--out", default=DEFAULT_OUT)
+    parser.add_argument("--self-test", action="store_true",
+                        help="teste le pipeline sans Ollama et quitte")
+    args = parser.parse_args()
+
+    if args.self_test:
+        self_test()
+        return
+
+    client = OllamaClient(model=args.model, host=args.host)
+    ok, msg = client.health()
+    print(f"[reasoner] {msg}")
+    if not ok:
+        raise SystemExit(
+            "\nInstalle et prépare Ollama d'abord :\n"
+            "  1. Télécharge Ollama : https://ollama.com\n"
+            f"  2. ollama pull {args.model}\n"
+            "  3. ollama serve   (puis relance cette commande)\n"
+        )
+
+    reasoner = Reasoner(client, source_dir=args.source)
+    reasoner.run()
+    reasoner.save(args.out)
+
+
+if __name__ == "__main__":
+    main()

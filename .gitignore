@@ -1,0 +1,15 @@
+# Environnements Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Données générées par le labo (base de la cible, résultats des scans)
+# -> reconstructibles via schema.sql / fuzzer.py / reasoner.py, pas du code.
+data/*.db
+data/*.json
+
+# Secrets (ne devraient jamais exister dans ce projet, mais par sécurité)
+.env
+*.key
+*.pem

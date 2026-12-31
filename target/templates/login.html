@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block body %}
+  <h2>Connexion</h2>
+  {% if error %}<p class="error">{{ error }}</p>{% endif %}
+  <form method="post" action="/login">
+    <p><input name="username" placeholder="nom d'utilisateur"></p>
+    <p><input name="password" type="password" placeholder="mot de passe"></p>
+    <button>Se connecter</button>
+  </form>
+  <p style="color:#888;font-size:.85rem">Comptes de test : alice / password123</p>
+{% endblock %}

@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block body %}
+  <h2>Mon compte</h2>
+  <div class="card">
+    <p><strong>ID :</strong> {{ user['id'] }}</p>
+    <p><strong>Utilisateur :</strong> {{ user['username'] }}</p>
+    <p><strong>Email :</strong> {{ user['email'] }}</p>
+    <p><strong>Administrateur :</strong> {{ 'oui' if user['is_admin'] else 'non' }}</p>
+  </div>
+  <p><a href="/logout">Se déconnecter</a></p>
+{% endblock %}

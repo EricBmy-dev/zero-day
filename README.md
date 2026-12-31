@@ -307,6 +307,39 @@ Ces garde-fous ne rendent pas B infaillible (il se trompe encore de ligne et
 surévalue sa confiance) : ils transforment ses erreurs prévisibles en bruit
 rattrapable, et C reste le juge final par la preuve.
 
+### Vrai test externe : OWASP Juice Shop (appli non écrite par nous)
+
+`target*` sont nos propres mises en scène. **OWASP Juice Shop** est une appli
+délibérément vulnérable, connue, écrite par d'autres (Node/Express/TypeScript,
+~115 fichiers serveur) — le vrai test de généralisation. La reconnaissance a
+immédiatement révélé le motif des vraies applis, absent de nos jouets : **la
+route et le code vulnérable vivent dans des fichiers différents**, reliés par
+un import :
+
+```
+server.ts :          import { login } from './routes/login'
+                     app.post('/rest/user/login', login())
+routes/login.ts:34 : models.sequelize.query(`... email = '${req.body.email}' ...`)  // SQLi
+```
+
+Trois adaptations en ont découlé (toutes vérifiées sur le vrai code Juice Shop) :
+
+| Trou révélé par Juice Shop | Correctif |
+|---|---|
+| Handler importé d'un autre fichier → mapping « même fichier » aveugle | résolution **cross-fichier** des imports (`route_linker`) : 255 routes serveur, 117 handlers cross-fichier résolus |
+| Chemins en tableau `['/a','/b']`, template dynamiques, bruit frontend (`this.http.get`) | extraction de chemins robuste + filtre « objet = app/router » |
+| API REST en corps **JSON**, pas en form | `validator` envoie du JSON aux routes Express (sinon faux négatif) |
+| Tout `req.headers.X` pris pour une identité → faux positifs (`Range`, `Host`) | liste d'exclusion des en-têtes HTTP standard |
+
+**Résultat (validateur C contre une instance Juice Shop live) :** la faille
+`routes/login.ts:34` se résout en `POST /rest/user/login` (params `email`,
+`password` lus dans le fichier handler), et C **confirme** le contournement
+d'authentification par SQLi — payload toujours-vrai : 784 octets (un vrai
+compte + JWT), payload toujours-faux : 26 octets (401) — tout en rejetant
+`password` (haché avant concaténation : FAUX POSITIF correct). Un seul verdict
+🔴, le bon. *(Le côté B — audit LLM des 63 fichiers `routes/` — se lance avec
+Ollama ; voir plus bas.)*
+
 ## Dashboard temps réel
 
 Le dashboard **pilote et affiche** les trois cerveaux depuis une page web,

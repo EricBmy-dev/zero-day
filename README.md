@@ -248,6 +248,10 @@ Deux briques ont été rendues **agnostiques au langage/framework** pour ça :
   (Flask, Express). Les sondes de preuve de C (SQLi, XSS, auth) n'ont PAS
   changé — elles parlent HTTP, donc elles étaient déjà agnostiques.
 
+> **Python ≥ 3.10 requis pour les cibles non-Python** (tree-sitter). Voir la
+> section Installation. Sur Python 3.9, seules `target/` et `target2/`
+> fonctionnent.
+
 ```bash
 cd target3 && npm install && cd ..
 node --experimental-sqlite target3/app.js &   # -> http://127.0.0.1:8002
@@ -255,12 +259,29 @@ python agent/reasoner.py --model qwen2.5-coder --source target3
 python agent/validator.py --url http://127.0.0.1:8002 --source target3
 ```
 
-**Résultat (validateur C contre le serveur Express live, trouvailles de B
-simulées)** : les 3 familles sont confirmées sur du JavaScript, avec
-`validator.py` inchangé — SQLi et XSS via B→route, et l'identité par cookie
-`uid` (lue indirectement par `currentUser(req)`) confirmée par le contrôle
-systématique de C. Reste à relancer le vrai raisonneur B (Ollama) dessus pour
-mesurer sa détection sur du JS.
+**Résultat (run RÉEL de bout en bout : B via Ollama/qwen2.5-coder + C contre
+le serveur Express live, sur machine utilisateur)** — le moteur tourne
+entièrement sur du JavaScript/Express, les deux cerveaux, avec `validator.py`
+inchangé. C a confirmé **4 failles** :
+
+| Faille | Détectée par | Note |
+|---|---|---|
+| SQLi (`/search`, concat JS) | B→route puis C | — |
+| Command-injection (`/tools/wordcount`) | B→route puis C | preuve arithmétique de shell |
+| Broken-auth (`/` et `/notes`, cookie `uid`) | **C seul** (contrôle systématique) | identité lue indirectement via `currentUser(req)` |
+
+Ce run illustre aussi **le rôle exact de C** : B a flaggé une ligne
+`WHERE id = ?` (requête **paramétrée, donc sûre**) comme SQLi **à 100 % de
+confiance** — un faux positif présenté avec aplomb. **C l'a rejeté**
+(`FAUX POSITIF`), car il exige une preuve runtime et non la parole de B.
+À l'inverse, ce run-là B a *raté* le XSS qu'il avait trouvé à un run
+précédent : c'est la **variance d'un petit modèle local**, run à run.
+
+**Conclusion honnête** : l'architecture **généralise** (B détecte + C prouve
+sur un langage/framework jamais câblés), mais **la fiabilité de B est le
+maillon faible** — attendu pour un petit LLM local. C'est précisément
+l'argument pour, à terme, pouvoir brancher un modèle plus fort (voir la
+roadmap : BYO agent / API) tout en gardant le filet de sécurité de C.
 
 ## Dashboard temps réel
 

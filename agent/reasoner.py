@@ -22,6 +22,7 @@ Usage :
 """
 
 import argparse
+import difflib
 import json
 import os
 from dataclasses import dataclass, asdict, field
@@ -67,7 +68,8 @@ class CodeFinding:
     source_line: str      # la vraie ligne du fichier (vérification)
     reasoning: str
     confidence: float
-    verified: bool        # True si la ligne existe réellement dans le fichier
+    verified: bool         # True si la ligne existe réellement dans le fichier
+    snippet_match: bool    # True si le snippet cité ressemble vraiment à cette ligne
     model: str
     timestamp: float = field(default_factory=time.time)
 
@@ -139,12 +141,37 @@ Code :
 # ---------------------------------------------------------------------------
 # Étape 4 : vérification des réponses du modèle
 # ---------------------------------------------------------------------------
+def snippet_matches(source_line, snippet):
+    """Le snippet cité par le modèle ressemble-t-il VRAIMENT à cette ligne ?
+
+    Un petit modèle cite parfois un numéro de ligne qui existe dans le
+    fichier (donc la vérification 'verified' passe) mais colle dessus un
+    raisonnement qui décrit en fait un tout autre endroit du code — une
+    hallucination d'association, pas d'invention de ligne. On la détecte en
+    comparant le texte cité au texte réel de la ligne : une citation
+    fantaisiste ne ressemblera presque jamais à la vraie ligne.
+    """
+    a = (source_line or "").strip()
+    b = (snippet or "").strip()
+    if not a or not b:
+        return False
+    if (len(b) >= 8 and b in a) or (len(a) >= 8 and a in b):
+        return True
+    ratio = difflib.SequenceMatcher(None, a, b).ratio()
+    return ratio >= 0.5
+
+
 def verify_findings(raw_findings, file_lines, rel_path, model_name):
     """Transforme les trouvailles brutes du modèle en CodeFinding vérifiés.
 
-    On se protège des hallucinations : numéro de ligne hors fichier, type
-    inconnu, champs manquants. Une trouvaille dont la ligne n'existe pas est
-    marquée verified=False (on la garde mais avec confiance réduite).
+    Deux niveaux de protection contre les hallucinations :
+      1. 'verified'       : la ligne citée existe-t-elle dans le fichier ?
+      2. 'snippet_match'  : le code cité correspond-il vraiment à cette ligne,
+                            ou le modèle a-t-il associé un raisonnement
+                            plausible à une ligne réelle mais sans rapport ?
+    Une trouvaille qui échoue à l'un des deux voit sa confiance baisser
+    fortement : elle reste visible (on ne supprime rien silencieusement)
+    mais clairement signalée comme douteuse.
     """
     known_types = {t.split(":")[0].strip().strip("- ")
                    for t in VULN_TAXONOMY.splitlines()}
@@ -159,10 +186,16 @@ def verify_findings(raw_findings, file_lines, rel_path, model_name):
 
         exists = 1 <= line <= len(file_lines)
         source_line = file_lines[line - 1].strip() if exists else ""
+        snippet = str(item.get("snippet", ""))[:300]
+        match = exists and snippet_matches(source_line, snippet)
+
         vtype = str(item.get("type", "unknown")).strip()
         confidence = float(item.get("confidence", 0.5) or 0.5)
         if not exists:
-            confidence *= 0.5          # on se méfie d'une ligne inexistante
+            confidence *= 0.5          # ligne inexistante : forte suspicion
+        elif not match:
+            confidence *= 0.4          # ligne réelle mais snippet qui ne colle
+                                        # pas : hallucination d'association
         if vtype not in known_types:
             vtype = "unknown"
 
@@ -170,11 +203,12 @@ def verify_findings(raw_findings, file_lines, rel_path, model_name):
             file=rel_path,
             line=line,
             type=vtype,
-            snippet=str(item.get("snippet", ""))[:300],
+            snippet=snippet,
             source_line=source_line,
             reasoning=str(item.get("reasoning", ""))[:500],
             confidence=round(min(max(confidence, 0.0), 1.0), 2),
             verified=exists,
+            snippet_match=match,
             model=model_name,
         ))
     return out
@@ -206,7 +240,12 @@ class Reasoner:
             raw = data.get("findings", []) if isinstance(data, dict) else []
             verified = verify_findings(raw, lines, rel, self.client.model)
             for f in verified:
-                flag = "✓" if f.verified else "≈"
+                if f.verified and f.snippet_match:
+                    flag = "✓"       # ligne réelle ET snippet cohérent
+                elif f.verified:
+                    flag = "?"       # ligne réelle MAIS snippet qui ne colle pas
+                else:
+                    flag = "≈"       # ligne inexistante
                 self._log(f"  [{flag}] L{f.line} {f.type} (conf {f.confidence:.0%}) "
                           f": {f.reasoning[:90]}")
             self.findings.extend(verified)
@@ -246,24 +285,37 @@ def self_test():
     print("Bloc numéroté envoyé au modèle :")
     print(chunks[0][1], "\n")
 
-    # 2. réponse JSON simulée (comme si codellama répondait), avec un piège :
-    #    une ligne 99 inexistante -> doit être marquée verified=False.
+    # 2. réponse JSON simulée (comme si codellama répondait), avec DEUX pièges :
+    #    - une ligne 99 inexistante               -> verified doit être False
+    #    - une ligne 1 réelle mais un snippet qui  -> verified=True MAIS
+    #      décrit en fait autre chose (le modèle      snippet_match doit être
+    #      a "halluciné une association")             False (c'est le piège
+    #                                                  réellement vu avec
+    #                                                  codellama en pratique)
     fake_raw = """Voici mon analyse :
     {"findings": [
-      {"line": 2, "type": "sqli", "snippet": "q = ... + u + ...",
+      {"line": 2, "type": "sqli", "snippet": "q = \\"SELECT * FROM users WHERE u='\\" + u + \\"'\\"",
        "reasoning": "entrée u concaténée dans la requête SQL", "confidence": 0.9},
       {"line": 99, "type": "xss", "snippet": "inexistant",
-       "reasoning": "hallucination test", "confidence": 0.7}
+       "reasoning": "hallucination test (ligne absente)", "confidence": 0.7},
+      {"line": 1, "type": "broken-auth",
+       "snippet": "if not check_password_hash(stored, p): return None",
+       "reasoning": "hallucination test (ligne réelle mais sans rapport)",
+       "confidence": 0.9}
     ]}"""
     data = parse_json_lenient(fake_raw)       # tolère le texte autour du JSON
     verified = verify_findings(data["findings"], sample, "demo.py", "fake-model")
 
     print("Trouvailles après vérification :")
     for f in verified:
-        print(f"  verified={f.verified}  L{f.line}  {f.type}  conf={f.confidence}"
-              f"  | source={f.source_line!r}")
-    assert verified[0].verified is True and verified[1].verified is False
-    assert verified[1].confidence < 0.7      # confiance réduite car ligne absente
+        print(f"  verified={f.verified}  snippet_match={f.snippet_match}  "
+              f"L{f.line}  {f.type}  conf={f.confidence}  | source={f.source_line!r}")
+
+    assert verified[0].verified is True and verified[0].snippet_match is True
+    assert verified[1].verified is False
+    assert verified[1].confidence < 0.7       # confiance réduite car ligne absente
+    assert verified[2].verified is True and verified[2].snippet_match is False
+    assert verified[2].confidence < 0.9       # confiance réduite car snippet incohérent
     print("\n[self-test] OK — le parsing tolérant et la vérification fonctionnent.")
 
 

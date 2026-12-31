@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>zeroday-lab — dashboard</title>
+<link rel="icon" type="image/svg+xml" href="/static/logo.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -52,9 +53,7 @@
   .brand { display: flex; align-items: center; gap: .6rem; }
   .brand .logo {
     width: 32px; height: 32px; border-radius: 9px;
-    background: linear-gradient(135deg, var(--accent), #8b8ff6);
-    display: flex; align-items: center; justify-content: center;
-    font-size: 15px; box-shadow: var(--shadow-sm);
+    box-shadow: var(--shadow-sm); flex-shrink: 0;
   }
   .brand h1 { font-size: .95rem; margin: 0; font-weight: 700; letter-spacing: -.01em; }
   .brand .sub { color: var(--text-faint); font-size: .72rem; font-weight: 500; margin-top: 1px; }
@@ -185,7 +184,7 @@
 
 <header>
   <div class="brand">
-    <div class="logo">🔬</div>
+    <img class="logo" src="/static/logo.svg" alt="zeroday-lab">
     <div>
       <h1>zeroday-lab</h1>
       <div class="sub">dashboard de recherche · 100% local</div>

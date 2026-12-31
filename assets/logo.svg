@@ -1,0 +1,18 @@
+<svg width="512" height="512" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1a1a1f"/>
+      <stop offset="1" stop-color="#000000"/>
+    </linearGradient>
+  </defs>
+
+  <!-- badge -->
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+
+  <!-- bouclier -->
+  <path d="M256 96 L372 136 V248 C372 328 322 392 256 420 C190 392 140 328 140 248 V136 Z"
+        fill="none" stroke="#ffffff" stroke-width="22" stroke-linejoin="round"/>
+
+  <!-- éclair / faille qui traverse le bouclier -->
+  <path d="M276 150 L206 272 L250 272 L224 366 L322 222 L270 222 Z" fill="#ffffff"/>
+</svg>

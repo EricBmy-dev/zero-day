@@ -1,3 +1,5 @@
+<img src="assets/logo.svg" alt="zeroday-lab" width="96">
+
 # zeroday-lab
 
 Laboratoire local de recherche en sécurité offensive **défensive**.

@@ -22,6 +22,7 @@ Usage :
 """
 
 import argparse
+import ast
 import difflib
 import json
 import os
@@ -128,6 +129,59 @@ def iter_chunks(lines, max_lines=120, overlap=15):
         if i + max_lines >= n:
             break
         i += max_lines - overlap
+
+
+def function_ranges(source_text):
+    """Lignes (début, fin), 1-based inclusives, de chaque fonction/route de
+    NIVEAU MODULE d'un fichier Python, dans l'ordre. None si le fichier ne
+    parse pas (ast.parse échoue) ou n'a aucune fonction — on retombe alors
+    sur le découpage par fenêtre de lignes."""
+    try:
+        tree = ast.parse(source_text)
+    except SyntaxError:
+        return None
+    ranges = [
+        (node.lineno, node.end_lineno)
+        for node in ast.iter_child_nodes(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and getattr(node, "end_lineno", None) is not None
+    ]
+    return sorted(ranges) or None
+
+
+def iter_py_chunks(lines, source_text, max_lines):
+    """Découpe un fichier Python PAR FONCTION plutôt que par fenêtre de
+    lignes fixe (iter_chunks) : deux failles dans deux fonctions distinctes
+    ne finissent donc JAMAIS diluées dans le même bloc, même proches en
+    numéro de ligne absolu.
+
+    Observé en pratique : un SQLi (dans une fonction) et un XSS (dans la
+    suivante), à seulement 33 lignes d'écart, tombaient dans le MÊME bloc
+    de 50 lignes avec le découpage par fenêtre — et le XSS était
+    systématiquement raté, noyé par le SQLi. Réduire max_lines ne règle
+    rien de façon fiable : ça ne fait que déplacer le seuil de distance en
+    dessous duquel deux failles restent diluées ensemble. Grouper par
+    fonction entière, elle, sépare TOUJOURS deux fonctions différentes,
+    quelle que soit leur proximité en lignes.
+
+    Les fonctions proches sont regroupées jusqu'à ~max_lines (pour garder
+    du contexte et limiter le nombre d'appels au modèle) ; une fonction à
+    elle seule plus longue que max_lines part quand même entière, jamais
+    coupée en plein milieu."""
+    ranges = function_ranges(source_text)
+    if not ranges:
+        yield from iter_chunks(lines, max_lines=max_lines)
+        return
+
+    n = len(lines)
+    chunk_start = 1
+    last_func_end = 0
+    for fstart, fend in ranges:
+        if last_func_end and (fend - chunk_start + 1) > max_lines:
+            yield chunk_start, lines[chunk_start - 1:last_func_end]
+            chunk_start = last_func_end + 1
+        last_func_end = max(last_func_end, fend)
+    yield chunk_start, lines[chunk_start - 1:n]
 
 
 def numbered_text(block, start_line):
@@ -309,10 +363,15 @@ class Reasoner:
     def analyze_file(self, path):
         rel = os.path.relpath(path, os.path.join(BASE_DIR, ".."))
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            lines = fh.read().splitlines()
+            source_text = fh.read()
+        lines = source_text.splitlines()
 
         self._log(f"\n--- Analyse de {rel} ({len(lines)} lignes) ---")
-        for start_line, block in iter_chunks(lines, max_lines=self.max_lines):
+        if rel.endswith(".py"):
+            chunker = iter_py_chunks(lines, source_text, self.max_lines)
+        else:
+            chunker = iter_chunks(lines, max_lines=self.max_lines)
+        for start_line, block in chunker:
             self._process_block(rel, lines, start_line, block)
 
     def _process_block(self, rel, file_lines, start_line, block, depth=0):
@@ -418,6 +477,38 @@ def self_test():
     assert verified[2].verified is True and verified[2].snippet_match is False
     assert verified[2].confidence < 0.9       # confiance réduite car snippet incohérent
     assert len(dedupe(verified + verified)) == len(verified)
+
+    # 3. découpage par fonction (.py) : deux fonctions distinctes ne doivent
+    #    JAMAIS finir diluées dans le même bloc, même proches en lignes —
+    #    c'est le bug réel observé sur target2/app.py (SQLi et XSS à 33
+    #    lignes d'écart, dans deux fonctions, finissaient dans le même bloc
+    #    de 50 lignes avec l'ancien découpage par fenêtre).
+    py_source = (
+        "def f_a():\n"
+        + "\n".join(f"    x{i} = {i}" for i in range(20)) + "\n"
+        "\n\n"
+        "def f_b():\n"
+        "    q = f\"SELECT * FROM t WHERE x = '{x}'\"  # sqli ici\n"
+        "\n\n"
+        "def f_c():\n"
+        + "\n".join(f"    y{i} = {i}" for i in range(20)) + "\n"
+        "\n\n"
+        "def f_d():\n"
+        "    body = Markup(x)  # xss ici\n"
+    )
+    py_lines = py_source.splitlines()
+    py_chunks = list(iter_py_chunks(py_lines, py_source, max_lines=30))
+    sqli_chunk = next(i for i, (s, b) in enumerate(py_chunks)
+                       if any("sqli ici" in line for line in b))
+    xss_chunk = next(i for i, (s, b) in enumerate(py_chunks)
+                      if any("xss ici" in line for line in b))
+    assert sqli_chunk != xss_chunk, (
+        "le découpage par fonction doit séparer deux fonctions distinctes "
+        "dans des blocs différents, même rapprochées en lignes"
+    )
+    print(f"  [✓] iter_py_chunks sépare {len(py_chunks)} blocs : sqli et xss "
+          f"(fonctions différentes) ne finissent pas dans le même bloc")
+
     print("\n[self-test] OK — le parsing tolérant et la vérification fonctionnent.")
 
 

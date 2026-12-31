@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block body %}
+  <h2>Tickets</h2>
+  {% if not agent %}
+    <p><em>Vue publique — seuls les tickets publics sont listés.</em></p>
+  {% endif %}
+  {% for t in tickets %}
+    <div class="card">
+      <a href="/tickets/{{ t['id'] }}">{{ t['subject'] }}</a>
+      {% if not t['public'] %}<span class="tag-private">(interne)</span>{% endif %}
+    </div>
+  {% endfor %}
+{% endblock %}

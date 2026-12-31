@@ -46,6 +46,7 @@ import requests
 
 from route_linker import (
     build_route_index, find_routes_for_finding, candidate_params, identity_routes,
+    concrete_path,
 )
 
 
@@ -122,7 +123,7 @@ def load_suspects(fuzzer_path, reasoner_path, source_dir=DEFAULT_SOURCE):
                 continue
             for route in find_routes_for_finding(f["file"], f["line"], routes):
                 for method, param in candidate_params(route):
-                    _add(method, route.path, param, vtype,
+                    _add(method, concrete_path(route.path), param, vtype,
                         f"reasoner (L{f['line']} {f['file']} -> route)")
 
         reasoner_types = {f["type"] for f in verified}
@@ -274,7 +275,7 @@ def probe_broken_auth_route(base_url, route):
     sans identité" (observé en pratique : ça masquait complètement la
     faille)."""
     session = requests.Session()
-    url = base_url.rstrip("/") + route.path
+    url = base_url.rstrip("/") + concrete_path(route.path)
     # allow_redirects=False : on veut la réaction DIRECTE de CETTE route (un
     # 302 vers /login est très différent d'un 200 avec la page de compte),
     # pas la page où une redirection mène, qui peut avoir une taille proche
@@ -292,23 +293,28 @@ def probe_broken_auth_route(base_url, route):
                 r = session.get(url, timeout=10, allow_redirects=False, **kwargs)
             except requests.RequestException:
                 continue
-            if r.status_code >= 400 or (r.status_code == baseline.status_code and r.text == baseline.text):
+            if r.status_code >= 400:
                 continue
-            status_changed = r.status_code != baseline.status_code
-            diff_ratio = abs(len(r.text) - len(baseline.text)) / max(len(r.text), len(baseline.text), 1)
-            if status_changed or diff_ratio > 0.05:
-                proof = {
-                    "identite_forcee": f"{kind}:{name}={value}",
-                    "status_reference": baseline.status_code, "status_force": r.status_code,
-                    "taille_reference": len(baseline.text), "taille_forcee": len(r.text),
-                }
-                return "FAILLE CONFIRMÉE", (
-                    f"Forcer le {kind_label[kind]} '{name}={value}' SANS AUCUNE connexion "
-                    f"préalable change la réponse de {route.path} (HTTP {baseline.status_code} -> "
-                    f"{r.status_code}, {len(baseline.text)} -> {len(r.text)} octets) par rapport "
-                    f"à une requête sans aucune identité : l'application fait confiance à cette "
-                    f"valeur brute."
-                ), proof
+            if r.status_code == baseline.status_code and r.text == baseline.text:
+                continue   # réponse rigoureusement identique : aucune preuve, pas de signal
+            # Au-delà de ce point, le code HTTP OU le corps diffère VRAIMENT de la
+            # référence sans identité — déjà une preuve, sans seuil de magnitude :
+            # contrairement au SQLi booléen (où une différence de taille massive
+            # distingue le signal du bruit), ici le signal utile peut être minime
+            # (ex: un nom propre en plus dans la page) — un seuil aurait caché une
+            # vraie faille trouvée en pratique sur target2/.
+            proof = {
+                "identite_forcee": f"{kind}:{name}={value}",
+                "status_reference": baseline.status_code, "status_force": r.status_code,
+                "taille_reference": len(baseline.text), "taille_forcee": len(r.text),
+            }
+            return "FAILLE CONFIRMÉE", (
+                f"Forcer le {kind_label[kind]} '{name}={value}' SANS AUCUNE connexion "
+                f"préalable change la réponse de {route.path} (HTTP {baseline.status_code} -> "
+                f"{r.status_code}, {len(baseline.text)} -> {len(r.text)} octets) par rapport "
+                f"à une requête sans aucune identité : l'application fait confiance à cette "
+                f"valeur brute."
+            ), proof
 
     return "FAUX POSITIF", (
         f"Forcer des identités candidates sur {route.path} ne change pas la réponse "

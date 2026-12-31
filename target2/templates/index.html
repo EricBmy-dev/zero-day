@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block body %}
+  <h2>Bienvenue sur TicketDesk</h2>
+  {% if agent %}
+    <p>Identifié comme agent <strong>{{ agent['name'] }}</strong> ({{ agent['role'] }}).</p>
+  {% else %}
+    <p>Aucun en-tête d'agent détecté : tu vois la vue publique.</p>
+  {% endif %}
+  <p>Service de support interne. Consulte les <a href="/tickets">tickets</a> ou
+     <a href="/tickets/search">cherche</a> par sujet.</p>
+{% endblock %}

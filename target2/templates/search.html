@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block body %}
+  <h2>Recherche de tickets</h2>
+  <form method="get" action="/tickets/search">
+    <input name="q" placeholder="sujet du ticket" value="{{ q }}">
+    <button>Chercher</button>
+  </form>
+  <ul>
+  {% for r in results %}
+    <li><a href="/tickets/{{ r['id'] }}">{{ r['subject'] }}</a></li>
+  {% endfor %}
+  </ul>
+{% endblock %}

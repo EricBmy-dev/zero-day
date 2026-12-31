@@ -167,6 +167,18 @@ def identity_routes(routes):
     return [r for r in routes if r.identity_sources and "GET" in r.methods]
 
 
+CONVERTER_RE = re.compile(r"<(?:\w+:)?(\w+)>")
+
+
+def concrete_path(route_path, default="1"):
+    """Remplace les convertisseurs de route Flask (<int:id>, <name>, ...)
+    par une valeur générique, pour qu'on puisse RÉELLEMENT requêter la
+    route — un chemin comme "/tickets/<int:ticket_id>" envoyé tel quel à
+    une URL échoue toujours (404) ; "1" est une estimation raisonnable
+    (le premier enregistrement existe presque toujours dans un labo)."""
+    return CONVERTER_RE.sub(default, route_path)
+
+
 def candidate_params(route):
     """Noms de paramètres candidats à attaquer pour une route donnée,
     chacun associé à la méthode HTTP qui le transporte RÉELLEMENT (un
@@ -265,6 +277,12 @@ def self_test():
         assert ("cookies", "uid") in by_path["/account"].identity_sources
         print(f"  [✓] /account repéré via l'appel indirect à current_user() "
               f"({by_path['/account'].identity_sources})")
+
+    # 6. une route paramétrée doit devenir une URL réellement requêtable.
+    assert concrete_path("/tickets/<int:ticket_id>") == "/tickets/1"
+    assert concrete_path("/users/<username>/edit") == "/users/1/edit"
+    assert concrete_path("/search") == "/search"
+    print("  [✓] concrete_path substitue les convertisseurs Flask par une valeur requêtable")
 
     print("\n[self-test] OK — la résolution ligne -> route Flask fonctionne.")
 

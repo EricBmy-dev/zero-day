@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block body %}
+  <h2>{{ ticket['subject'] }}</h2>
+  <p>{{ ticket['body'] }}</p>
+  <hr>
+  <h3>Réponses</h3>
+  {% for r in replies %}
+    <div class="reply"><strong>{{ r.author }}</strong> : {{ r.body }}</div>
+  {% endfor %}
+  <form method="post">
+    <p><input name="author" placeholder="ton nom"></p>
+    <p><textarea name="body" placeholder="ta réponse" rows="3" style="width:70%"></textarea></p>
+    <button>Répondre</button>
+  </form>
+{% endblock %}

@@ -14,19 +14,25 @@ failles et les prouve — **uniquement sur du code à moi, en local, hors ligne*
 
 ```
 zeroday-lab/
-├── target/              # 🎯 LA CIBLE : appli web vulnérable (à hacker)
-│   ├── app.py           #    serveur Flask (MiniSocial)
+├── target/              # 🎯 LA CIBLE #1 : appli web vulnérable (à hacker)
+│   ├── app.py           #    serveur Flask (MiniSocial) — cookie, concaténation SQL, |safe
 │   ├── db.py            #    couche SQLite
 │   ├── schema.sql       #    données de départ
 │   └── templates/       #    pages HTML
 │
+├── target2/             # 🎯 LA CIBLE #2 : mêmes familles de failles, écrites autrement
+│   ├── app.py           #    serveur Flask (TicketDesk) — header, f-string SQL, Markup()
+│   │                    #    sert à tester si l'agent généralise au-delà de target/
+│   ├── db.py / schema.sql / templates/
+│
 ├── agent/               # 🤖 L'AGENT CHERCHEUR
 │   ├── payloads.py      #    [A] bibliothèque d'entrées bizarres
 │   ├── detectors.py     #    [A] détecteurs d'anomalies
-│   ├── targets.py       #    [A] carte des points d'injection
+│   ├── targets.py       #    [A] carte des points d'injection (target/ uniquement)
 │   ├── fuzzer.py        #    [A] moteur de fuzzing
 │   ├── llm_client.py    #    [B] client du LLM local (Ollama)
 │   ├── reasoner.py      #    [B] raisonnement LLM local
+│   ├── route_linker.py  #    [B→C] relie une ligne de code à sa route Flask (AST)
 │   └── validator.py     #    [C] validateur de preuve  ← on est ici
 │
 ├── dashboard/           # 📊 tableau de bord temps réel  ← on est ici
@@ -123,10 +129,14 @@ Méthodes de preuve :
   (`' AND '1'='2' -- `) doivent produire des réponses nettement différentes.
 - **XSS** : le payload (avec un marqueur unique) doit ressortir **tel quel**,
   non échappé, dans le HTML renvoyé.
-- **Authentification cassée** : contrôle **systématique**, indépendant des
-  soupçons de A et B (comme le ferait un chercheur humain) — on force le
-  cookie de session à un petit identifiant SANS s'être jamais connecté, pour
-  voir si l'appli lui fait confiance sans le vérifier.
+- **Authentification cassée** : contrôle **systématique et générique**,
+  indépendant des soupçons de A et B (comme le ferait un chercheur humain) —
+  `route_linker` repère statiquement TOUTE route qui lit une identité depuis
+  un cookie/header non vérifié (y compris via une fonction d'aide comme
+  `current_user()`), puis on force une valeur candidate SANS jamais s'être
+  connecté : si la réponse diffère d'une requête sans aucune identité,
+  l'appli lui fait confiance sans la vérifier. Aucun mot du domaine à
+  connaître à l'avance (pas de "/account" ni de "Administrateur" câblés).
 
 Lancer le labo complet (cible + fuzzer), puis le validateur :
 
@@ -144,11 +154,36 @@ python agent/validator.py --self-test
 
 Résultats dans `data/findings_validated.json`.
 
-> ⚠️ Limite actuelle : seul le fuzzer (A) alimente le validateur en cibles de
-> test, car lui seul connaît la route/le paramètre exact. Le raisonneur (B)
-> ne sert aujourd'hui que de corroboration textuelle (même type de faille
-> suspecté quelque part dans le code). Piste d'amélioration : apprendre au
-> raisonneur à associer une ligne de code à la route Flask qui l'exécute.
+**Le raisonneur (B) alimente aussi le validateur**, en plus du fuzzer :
+`route_linker.py` résout statiquement (par AST) une trouvaille de B
+(fichier + numéro de ligne) en route Flask réelle + paramètre à attaquer —
+y compris pour un `.html` (quelle route rend ce template ?). Fonctionne
+même SANS fuzzer :
+
+```bash
+python target/app.py &
+python agent/reasoner.py --model qwen2.5-coder
+python agent/validator.py --url http://127.0.0.1:8000
+```
+
+### Tester la généralisation sur une 2e cible (`target2/`)
+
+`target/` (MiniSocial) et `target2/` (TicketDesk) ont les **mêmes familles
+de failles**, mais écrites différemment — pour vérifier que B ne fait pas
+que reconnaître les motifs qu'on lui a appris, et que la résolution
+ligne→route de `route_linker` marche sur un code jamais vu :
+
+| | `target/` (MiniSocial) | `target2/` (TicketDesk) |
+|---|---|---|
+| Identité | cookie `uid` | header `X-Agent-Id` |
+| SQLi | concaténation (`+`) | f-string |
+| XSS | filtre Jinja `\| safe` | `Markup()` côté Python |
+
+```bash
+python target2/app.py &           # -> http://127.0.0.1:8001
+python agent/reasoner.py --model qwen2.5-coder --source target2
+python agent/validator.py --url http://127.0.0.1:8001 --source target2
+```
 
 ## Dashboard temps réel
 

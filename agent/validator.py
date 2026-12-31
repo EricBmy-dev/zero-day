@@ -18,12 +18,15 @@ Méthode, pour chaque type de faille :
   - XSS   : preuve directe — un payload avec un marqueur unique doit
             ressortir TEL QUEL (non échappé) dans le HTML renvoyé. S'il est
             échappé (&lt;script&gt;...), ce n'est pas exploitable : faux positif.
-  - Auth cassée : CONTRÔLE SYSTÉMATIQUE, indépendant des soupçons de A et B.
-            Un chercheur en sécurité teste toujours les frontières
-            d'authentification, même sans alerte préalable (c'est une classe
-            de test standard : la manipulation d'identifiant de session).
-            Ici : forcer le cookie de session à un petit entier SANS jamais
-            s'être connecté, et voir si l'appli fait confiance à cette valeur.
+  - Auth cassée : CONTRÔLE SYSTÉMATIQUE, indépendant des soupçons de A et B,
+            sur TOUTE route où route_linker a repéré une identité lue
+            depuis un cookie/header (quel que soit son nom). Un chercheur
+            en sécurité teste toujours les frontières d'authentification,
+            même sans alerte préalable. Preuve DIFFÉRENTIELLE, sans rien
+            connaître du domaine : une requête SANS identité (référence)
+            doit donner la même réponse qu'une requête avec une identité
+            forcée, SI l'appli vérifie vraiment cette identité ; sinon,
+            elle fait confiance à la valeur brute.
 
 Chaque vérification débouche sur un verdict : FAILLE CONFIRMÉE, FAUX POSITIF,
 ou NON TESTABLE (ex: cible injoignable), toujours avec la preuve brute jointe.
@@ -41,7 +44,9 @@ from dataclasses import dataclass, asdict, field
 
 import requests
 
-from route_linker import build_route_index, find_routes_for_finding, candidate_params
+from route_linker import (
+    build_route_index, find_routes_for_finding, candidate_params, identity_routes,
+)
 
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -244,38 +249,70 @@ def probe_xss(session, base_url, method, path, param, fixed=None):
     ), proof
 
 
-def probe_broken_auth(base_url):
+IDENTITY_CANDIDATES = ("1", "2", "3", "admin", "administrator")
+
+
+def probe_broken_auth_route(base_url, route):
     """Contrôle SYSTÉMATIQUE des frontières d'authentification, indépendant
     des soupçons de A et B : un chercheur teste toujours ce point, même sans
     alerte préalable, car c'est une classe de faille à fort impact et peu
     coûteuse à vérifier.
 
-    Méthode : forcer le cookie de session à un petit identifiant numérique
-    SANS JAMAIS s'être connecté. Si l'appli renvoie des données de compte
-    (ex: la page /account), elle fait confiance au cookie sans le signer ni
-    le vérifier -> usurpation d'identité triviale."""
-    url = base_url.rstrip("/") + "/account"
-    for candidate_id in (1, 2, 3):
-        try:
-            r = requests.get(url, cookies={"uid": str(candidate_id)}, timeout=10)
-        except requests.RequestException as e:
-            return "NON TESTABLE", f"Erreur réseau : {e}", {}
-        if r.status_code == 200 and "Administrateur" in r.text:
-            proof = {
-                "cookie_force": f"uid={candidate_id}",
-                "status": r.status_code,
-                "extrait": r.text[:400],
-            }
-            return "FAILLE CONFIRMÉE", (
-                f"En forçant le cookie 'uid={candidate_id}' SANS AUCUNE "
-                f"connexion préalable, on accède à la page de compte comme "
-                f"si on était authentifié : l'application fait confiance au "
-                f"cookie sans le signer ni le vérifier (usurpation triviale)."
-            ), proof
+    Généralisée (ne connaît RIEN du domaine, contrairement à une version qui
+    chercherait un mot précis comme "Administrateur" dans la réponse) :
+    route_linker a repéré statiquement que cette route lit une identité
+    depuis un cookie ou un header NON vérifié. La preuve est différentielle,
+    comme pour le SQLi booléen : une requête SANS AUCUNE identité (baseline)
+    doit donner la MÊME réponse qu'une requête avec une identité forcée, SI
+    l'application vérifie vraiment cette identité. Si forcer une valeur
+    (sans jamais s'être connecté) change la réponse, l'appli fait confiance
+    à cette valeur brute -> usurpation d'identité triviale.
+
+    Utilise une session HTTP ISOLÉE (jamais celle des autres sondes) : une
+    preuve SQLi réussie sur /login est une VRAIE connexion qui pose un
+    cookie de session légitime — le réutiliser ici fausserait la "référence
+    sans identité" (observé en pratique : ça masquait complètement la
+    faille)."""
+    session = requests.Session()
+    url = base_url.rstrip("/") + route.path
+    # allow_redirects=False : on veut la réaction DIRECTE de CETTE route (un
+    # 302 vers /login est très différent d'un 200 avec la page de compte),
+    # pas la page où une redirection mène, qui peut avoir une taille proche
+    # par coïncidence et noyer le signal dans la comparaison d'octets.
+    try:
+        baseline = session.get(url, timeout=10, allow_redirects=False)
+    except requests.RequestException as e:
+        return "NON TESTABLE", f"Erreur réseau (référence) : {e}", {}
+
+    kind_label = {"cookies": "cookie", "headers": "header"}
+    for kind, name in sorted(route.identity_sources):
+        for value in IDENTITY_CANDIDATES:
+            kwargs = {"cookies": {name: value}} if kind == "cookies" else {"headers": {name: value}}
+            try:
+                r = session.get(url, timeout=10, allow_redirects=False, **kwargs)
+            except requests.RequestException:
+                continue
+            if r.status_code >= 400 or (r.status_code == baseline.status_code and r.text == baseline.text):
+                continue
+            status_changed = r.status_code != baseline.status_code
+            diff_ratio = abs(len(r.text) - len(baseline.text)) / max(len(r.text), len(baseline.text), 1)
+            if status_changed or diff_ratio > 0.05:
+                proof = {
+                    "identite_forcee": f"{kind}:{name}={value}",
+                    "status_reference": baseline.status_code, "status_force": r.status_code,
+                    "taille_reference": len(baseline.text), "taille_forcee": len(r.text),
+                }
+                return "FAILLE CONFIRMÉE", (
+                    f"Forcer le {kind_label[kind]} '{name}={value}' SANS AUCUNE connexion "
+                    f"préalable change la réponse de {route.path} (HTTP {baseline.status_code} -> "
+                    f"{r.status_code}, {len(baseline.text)} -> {len(r.text)} octets) par rapport "
+                    f"à une requête sans aucune identité : l'application fait confiance à cette "
+                    f"valeur brute."
+                ), proof
 
     return "FAUX POSITIF", (
-        "Impossible d'accéder à /account en forçant un cookie 'uid' "
-        "arbitraire sans authentification préalable."
+        f"Forcer des identités candidates sur {route.path} ne change pas la réponse "
+        f"par rapport à une requête sans aucune identité : pas de preuve d'usurpation."
     ), {}
 
 
@@ -316,12 +353,22 @@ class Validator:
             self._record(f"{method} {path} (param={param})", vtype,
                         s["suspected_by"], verdict, reasoning, proof)
 
-        # Contrôle systématique, qu'A ou B l'aient suspecté ou non.
-        self._log("\n=== Contrôle systématique : frontières d'authentification (/account) "
-                  "[origine: C (contrôle systématique)] ===")
-        verdict, reasoning, proof = probe_broken_auth(self.base_url)
-        self._record("GET /account (cookie: uid)", "broken-auth",
-                    {"validateur (contrôle systématique)"}, verdict, reasoning, proof)
+        # Contrôle systématique, qu'A ou B l'aient suspecté ou non : TOUTE
+        # route qui lit une identité depuis un cookie/header (repérée
+        # statiquement par route_linker), quel que soit le nom de la route
+        # ou de l'identifiant — plus besoin de connaître "/account" ou "uid"
+        # à l'avance, ça marche sur n'importe quelle cible Flask.
+        id_routes = identity_routes(build_route_index(source_dir))
+        if not id_routes:
+            self._log("\n=== Contrôle systématique : aucune route ne lit d'identité "
+                      "via cookie/header détectée ===")
+        for route in id_routes:
+            idents = ", ".join(f"{k}:{n}" for k, n in sorted(route.identity_sources))
+            self._log(f"\n=== Contrôle systématique : authentification sur {route.path} "
+                      f"({idents}) [origine: C (contrôle systématique)] ===")
+            verdict, reasoning, proof = probe_broken_auth_route(self.base_url, route)
+            self._record(f"GET {route.path} (identité: {idents})", "broken-auth",
+                        {"validateur (contrôle systématique)"}, verdict, reasoning, proof)
 
         n_confirmed = sum(1 for v in self.verdicts if v.verdict == "FAILLE CONFIRMÉE")
         self._log(f"\n[validator] terminé : {len(self.verdicts)} vérification(s), "
@@ -389,6 +436,17 @@ def self_test():
         q = request.args.get("q", "")
         return f"<p>{escape(q)}</p>"
 
+    @app.route("/whoami_vuln")
+    def whoami_vuln():
+        role = request.cookies.get("role", "guest")   # volontairement troué
+        secret = "TOP-SECRET" if role == "admin" else "n/a"
+        return f"role={role} secret={secret}"
+
+    @app.route("/whoami_safe")
+    def whoami_safe():
+        _ = request.cookies.get("role", "guest")       # lu, mais jamais utilisé
+        return "role=guest secret=n/a"
+
     port = 58391
     server = threading.Thread(
         target=lambda: app.run(host="127.0.0.1", port=port, debug=False, use_reloader=False),
@@ -419,6 +477,39 @@ def self_test():
     verdict, reasoning, _ = probe_xss(session, base_url, "GET", "/xss_safe", "q")
     print(f"  -> {verdict} : {reasoning[:100]}")
     assert verdict == "FAUX POSITIF"
+
+    # route_linker a besoin d'un VRAI fichier source à lire (il ne lit jamais
+    # la mémoire du processus) : on écrit sur disque le même code que les
+    # routes whoami_* ci-dessus, juste pour que l'AST les repère.
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        src_dir = os.path.join(tmp, "target")
+        os.makedirs(src_dir)
+        with open(os.path.join(src_dir, "app.py"), "w", encoding="utf-8") as fh:
+            fh.write(
+                '@app.route("/whoami_vuln")\n'
+                'def whoami_vuln():\n'
+                '    role = request.cookies.get("role", "guest")\n'
+                '    return f"role={role}"\n'
+                '\n'
+                '@app.route("/whoami_safe")\n'
+                'def whoami_safe():\n'
+                '    _ = request.cookies.get("role", "guest")\n'
+                '    return "role=guest"\n'
+            )
+        routes = build_route_index(src_dir)
+        vuln_route = next(r for r in routes if r.path == "/whoami_vuln")
+        safe_route = next(r for r in routes if r.path == "/whoami_safe")
+
+        print("--- sonde broken-auth sur /whoami_vuln (doit être CONFIRMÉE) ---")
+        verdict, reasoning, _ = probe_broken_auth_route(base_url, vuln_route)
+        print(f"  -> {verdict} : {reasoning[:100]}")
+        assert verdict == "FAILLE CONFIRMÉE"
+
+        print("--- sonde broken-auth sur /whoami_safe (doit être FAUX POSITIF) ---")
+        verdict, reasoning, _ = probe_broken_auth_route(base_url, safe_route)
+        print(f"  -> {verdict} : {reasoning[:100]}")
+        assert verdict == "FAUX POSITIF"
 
     print("\n[self-test] OK — les sondes distinguent bien le vulnérable du sain.")
 

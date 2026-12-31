@@ -40,6 +40,8 @@ import re
 
 PARAM_RE = re.compile(r"request\.(args|form|values)\.get\(\s*[\"'](\w+)[\"']")
 TEMPLATE_RE = re.compile(r"render_template(?:_string)?\(\s*[\"']([\w./-]+\.html)[\"']")
+IDENTITY_RE = re.compile(r"request\.(cookies|headers)\.get\(\s*[\"']([\w-]+)[\"']")
+CALL_RE = re.compile(r"\b([a-zA-Z_]\w*)\s*\(")
 
 
 class RouteInfo:
@@ -52,6 +54,7 @@ class RouteInfo:
         self.end_line = end_line
         self.templates = set()          # noms de templates rendus par cette route
         self.params = set()             # {(source, nom)} ex: {("form", "username")}
+        self.identity_sources = set()   # {(source, nom)} ex: {("cookies", "uid")}
 
     def __repr__(self):
         return f"<Route {sorted(self.methods)} {self.path} @{self.file}:{self.start_line}>"
@@ -92,6 +95,39 @@ def build_route_index(source_dir):
             except SyntaxError:
                 continue
             lines = text.splitlines()
+
+            # Passe 1 : TOUTES les fonctions du fichier (route ou non), pour
+            # pouvoir suivre un appel vers une fonction d'aide — un motif
+            # Flask très courant (ex: current_user() factorisée hors de la
+            # route) que les motifs direct_* seuls raterait.
+            funcs = {}   # nom -> {body_text, identity_sources, calls}
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                start = node.lineno
+                end = getattr(node, "end_lineno", None) or len(lines)
+                body_text = "\n".join(lines[start - 1:end])
+                funcs[node.name] = {
+                    "body_text": body_text,
+                    "identity_sources": set(IDENTITY_RE.findall(body_text)),
+                    "calls": set(CALL_RE.findall(body_text)) - {node.name},
+                }
+
+            def resolve_identity_sources(func_name, depth=4, seen=None):
+                """Identités lues directement par cette fonction, PLUS celles
+                de toute fonction locale qu'elle appelle (transitivement,
+                profondeur bornée pour éviter une récursion pathologique)."""
+                seen = seen or set()
+                if func_name in seen or func_name not in funcs or depth <= 0:
+                    return set()
+                seen.add(func_name)
+                info = funcs[func_name]
+                out = set(info["identity_sources"])
+                for called in info["calls"]:
+                    out |= resolve_identity_sources(called, depth - 1, seen)
+                return out
+
+            # Passe 2 : les routes, avec leur résolution transitive d'identité.
             for node in ast.walk(tree):
                 if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     continue
@@ -103,9 +139,10 @@ def build_route_index(source_dir):
                     start = node.lineno
                     end = getattr(node, "end_lineno", None) or len(lines)
                     r = RouteInfo(route_path, methods, node.name, rel, start, end)
-                    body_text = "\n".join(lines[start - 1:end])
+                    body_text = funcs[node.name]["body_text"]
                     r.templates = set(TEMPLATE_RE.findall(body_text))
                     r.params = {(src, nom) for src, nom in PARAM_RE.findall(body_text)}
+                    r.identity_sources = resolve_identity_sources(node.name)
                     routes.append(r)
     return routes
 
@@ -119,6 +156,15 @@ def find_routes_for_finding(file_rel, line, routes):
     if file_rel.endswith(".html"):
         return [r for r in routes if base in r.templates]
     return []
+
+
+def identity_routes(routes):
+    """Routes GET qui lisent une identité depuis un cookie/header NON
+    vérifié — cibles candidates pour la preuve générique d'authentification
+    cassée (voir probe_broken_auth_route dans validator.py). GET seulement :
+    la preuve compare une réponse normale à une réponse avec identité
+    forcée, ce qui suppose une requête sans effet de bord."""
+    return [r for r in routes if r.identity_sources and "GET" in r.methods]
 
 
 def candidate_params(route):
@@ -161,13 +207,27 @@ def self_test():
                 'def search():\n'
                 '    q = request.args.get("q", "")\n'
                 '    return render_template("results.html", q=q)\n'
+                '\n'
+                '@app.route("/whoami")\n'
+                'def whoami():\n'
+                '    role = request.cookies.get("role", "guest")\n'
+                '    return role\n'
+                '\n'
+                'def current_user():\n'
+                '    uid = request.cookies.get("uid")\n'
+                '    return db.get(uid)\n'
+                '\n'
+                '@app.route("/account")\n'
+                'def account():\n'
+                '    user = current_user()\n'
+                '    return str(user)\n'
             )
         with open(os.path.join(source_dir, "templates", "results.html"), "w", encoding="utf-8") as fh:
             fh.write("<p>{{ q | safe }}</p>\n")
 
         routes = build_route_index(source_dir)
         print(f"routes trouvées : {routes}")
-        assert len(routes) == 2
+        assert len(routes) == 4
 
         # 1. trouvaille dans un .py : la ligne de concaténation SQL tombe
         #    bien dans l'intervalle de la route /login, avec le bon param.
@@ -189,6 +249,22 @@ def self_test():
         # 3. une ligne hors de toute route ne résout rien (pas de faux lien).
         assert find_routes_for_finding(login_py, 2, routes) == []
         print("  [✓] une ligne hors route ne résout aucune cible")
+
+        # 4. /whoami lit une identité depuis un cookie NON vérifié : une
+        #    cible candidate pour la preuve générique d'authentification.
+        id_routes = identity_routes(routes)
+        by_path = {r.path: r for r in id_routes}
+        assert set(by_path) == {"/whoami", "/account"}
+        assert ("cookies", "role") in by_path["/whoami"].identity_sources
+        print(f"  [✓] /whoami repéré comme route à identité non vérifiée "
+              f"({by_path['/whoami'].identity_sources})")
+
+        # 5. /account ne lit AUCUN cookie dans son propre corps : l'identité
+        #    est lue par current_user(), une fonction d'aide qu'elle appelle.
+        #    Motif très courant (c'est exactement celui du labo zero-day).
+        assert ("cookies", "uid") in by_path["/account"].identity_sources
+        print(f"  [✓] /account repéré via l'appel indirect à current_user() "
+              f"({by_path['/account'].identity_sources})")
 
     print("\n[self-test] OK — la résolution ligne -> route Flask fonctionne.")
 

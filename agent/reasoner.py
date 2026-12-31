@@ -39,12 +39,36 @@ DEFAULT_OUT = os.path.join(BASE_DIR, "..", "data", "findings_reasoner.json")
 SOURCE_EXTENSIONS = (".py", ".html", ".js")
 
 # Taxonomie donnée au modèle : des définitions COURTES l'aident à bien classer.
+#
+# IMPORTANT (retour d'expérience) : un petit LLM local repère bien les failles
+# qui ont une syntaxe "visiblement louche" (concaténation de chaînes, +,
+# guillemets qui se mélangent). Il rate presque systématiquement les failles
+# de LOGIQUE qui n'ont AUCUNE syntaxe suspecte — ex: faire confiance à un
+# cookie non signé, ou désactiver l'échappement HTML via un mot-clé du
+# framework (`| safe`). On a donc explicitement décrit CES motifs-là, en
+# plus de la définition générale, pour que le modèle les cherche activement
+# au lieu de s'arrêter aux indices syntaxiques évidents.
 VULN_TAXONOMY = """\
 - sqli            : une entrée utilisateur est concaténée dans une requête SQL
-- xss             : une entrée utilisateur est insérée dans du HTML sans échappement
-- broken-auth     : contrôle d'identité/session absent, faible ou contournable
-                    (ex: cookie de session falsifiable, mot de passe mal vérifié,
-                     accès à des données d'autrui sans contrôle)
+- xss             : une entrée utilisateur est insérée dans du HTML sans
+                    échappement. ATTENTION, pas seulement la concaténation :
+                    en Jinja2 l'échappement automatique peut être désactivé
+                    explicitement sans AUCUNE syntaxe suspecte dans la
+                    variable elle-même — le filtre `| safe`, `Markup(...)`,
+                    `{% autoescape false %}`, ou une chaîne HTML assemblée
+                    par + / f-string puis passée à `render_template_string`
+                    sont CHACUN, à eux seuls, un signe de XSS à signaler.
+- broken-auth     : contrôle d'identité/session absent, faible ou
+                    contournable. ATTENTION, motif fréquent et SANS syntaxe
+                    suspecte : une valeur lue directement depuis un cookie ou
+                    un header (ex: `request.cookies.get("...")`,
+                    `request.headers.get("...")`) et utilisée TELLE QUELLE
+                    comme identité (ex: dans une requête "WHERE id = ?")
+                    SANS vérifier de signature ni de session côté serveur —
+                    même si le code est propre, sans guillemets ni
+                    concaténation, c'est une faille d'authentification.
+                    Autres signes : mot de passe comparé sans hachage sûr,
+                    accès à des données d'autrui sans contrôle de propriété.
 - path-traversal  : un chemin de fichier est construit avec une entrée utilisateur
 - ssti            : une entrée utilisateur finit dans un template évalué
 - command-injection : une entrée utilisateur finit dans une commande système
@@ -129,6 +153,17 @@ en début de ligne (format « numéro| code »).
 
 Types de failles à rechercher :
 {VULN_TAXONOMY}
+
+Avant de conclure qu'un bloc est sûr, vérifie explicitement, ligne par ligne,
+CES DEUX POINTS qui n'ont aucune syntaxe suspecte (pas de guillemets, pas de
+concaténation) et sont donc faciles à rater en lisant vite :
+  1. Y a-t-il un `| safe`, un `Markup(...)`, un `autoescape false`, ou une
+     chaîne HTML construite puis rendue avec `render_template_string` ?
+     -> signale "xss", même si la variable affichée semble "propre".
+  2. Y a-t-il une lecture de `request.cookies` ou `request.headers` dont la
+     valeur sert ensuite à identifier un utilisateur (ex: requête par id),
+     SANS vérification de signature ni de session serveur ?
+     -> signale "broken-auth", même si le code est bien écrit.
 
 Pour CHAQUE vulnérabilité trouvée, donne un objet avec :
   "line"       : le numéro de ligne exact (entier) affiché à gauche

@@ -87,27 +87,36 @@ def discover_files(source_dir):
     return sorted(files)
 
 
-def chunk_numbered(lines, max_lines=120, overlap=15):
-    """Découpe une liste de lignes en morceaux qui se chevauchent légèrement.
+def iter_chunks(lines, max_lines=120, overlap=15):
+    """Découpe une liste de lignes en morceaux BRUTS qui se chevauchent.
 
     Le chevauchement évite de "couper" une faille en deux entre deux morceaux.
-    Chaque morceau garde les VRAIS numéros de ligne (offset), indispensable
-    pour que le modèle cite une ligne vérifiable.
+    Retourne (numéro de 1ère ligne, lignes brutes) — pas encore numéroté en
+    texte — pour qu'on puisse re-découper un bloc plus finement si besoin
+    (ex: si le modèle plante dessus).
     """
-    chunks = []
     i = 0
     n = len(lines)
     while i < n:
         block = lines[i:i + max_lines]
         start_line = i + 1                     # numérotation humaine (1-based)
-        numbered = "\n".join(
-            f"{start_line + k:4d}| {line}" for k, line in enumerate(block)
-        )
-        chunks.append((start_line, numbered))
+        yield start_line, block
         if i + max_lines >= n:
             break
         i += max_lines - overlap
-    return chunks
+
+
+def numbered_text(block, start_line):
+    """Transforme des lignes brutes en texte numéroté 'N| code', comme vu
+    par le modèle. Les VRAIS numéros de ligne sont indispensables pour que
+    le modèle cite une ligne vérifiable."""
+    return "\n".join(f"{start_line + k:4d}| {line}" for k, line in enumerate(block))
+
+
+def chunk_numbered(lines, max_lines=120, overlap=15):
+    """Comme iter_chunks, mais retourne directement le texte déjà numéroté."""
+    return [(start, numbered_text(block, start))
+            for start, block in iter_chunks(lines, max_lines, overlap)]
 
 
 # ---------------------------------------------------------------------------
@@ -218,10 +227,12 @@ def verify_findings(raw_findings, file_lines, rel_path, model_name):
 # Le raisonneur
 # ---------------------------------------------------------------------------
 class Reasoner:
-    def __init__(self, client, source_dir=DEFAULT_SOURCE, verbose=True):
+    def __init__(self, client, source_dir=DEFAULT_SOURCE, verbose=True,
+                 max_lines=120):
         self.client = client
         self.source_dir = source_dir
         self.verbose = verbose
+        self.max_lines = max_lines   # lignes par bloc envoyé au modèle
         self.findings = []
 
     def analyze_file(self, path):
@@ -230,25 +241,43 @@ class Reasoner:
             lines = fh.read().splitlines()
 
         self._log(f"\n--- Analyse de {rel} ({len(lines)} lignes) ---")
-        for start_line, numbered in chunk_numbered(lines):
-            user_prompt = build_user_prompt(rel, numbered)
-            try:
-                data = self.client.ask_json(SYSTEM_PROMPT, user_prompt)
-            except OllamaError as e:
-                self._log(f"  [!] erreur modèle sur le bloc @L{start_line} : {e}")
-                continue
-            raw = data.get("findings", []) if isinstance(data, dict) else []
-            verified = verify_findings(raw, lines, rel, self.client.model)
-            for f in verified:
-                if f.verified and f.snippet_match:
-                    flag = "✓"       # ligne réelle ET snippet cohérent
-                elif f.verified:
-                    flag = "?"       # ligne réelle MAIS snippet qui ne colle pas
-                else:
-                    flag = "≈"       # ligne inexistante
-                self._log(f"  [{flag}] L{f.line} {f.type} (conf {f.confidence:.0%}) "
-                          f": {f.reasoning[:90]}")
-            self.findings.extend(verified)
+        for start_line, block in iter_chunks(lines, max_lines=self.max_lines):
+            self._process_block(rel, lines, start_line, block)
+
+    def _process_block(self, rel, file_lines, start_line, block, depth=0):
+        """Analyse un bloc de lignes. Si le modèle plante dessus (ex: erreur
+        500 d'Ollama — vu en pratique sur certains blocs), on redécoupe le
+        bloc en deux et on réessaie chaque moitié séparément, plutôt que de
+        perdre silencieusement toute l'analyse de cette portion du fichier.
+        """
+        numbered = numbered_text(block, start_line)
+        user_prompt = build_user_prompt(rel, numbered)
+        try:
+            data = self.client.ask_json(SYSTEM_PROMPT, user_prompt)
+        except OllamaError as e:
+            if len(block) > 30 and depth < 2:
+                mid = len(block) // 2
+                self._log(f"  [!] erreur modèle sur le bloc @L{start_line} "
+                          f"({len(block)} lignes) : {e} -> redécoupage en 2")
+                self._process_block(rel, file_lines, start_line, block[:mid], depth + 1)
+                self._process_block(rel, file_lines, start_line + mid, block[mid:], depth + 1)
+            else:
+                self._log(f"  [!] erreur modèle sur le bloc @L{start_line} "
+                          f"({len(block)} lignes), abandon de ce bloc : {e}")
+            return
+
+        raw = data.get("findings", []) if isinstance(data, dict) else []
+        verified = verify_findings(raw, file_lines, rel, self.client.model)
+        for f in verified:
+            if f.verified and f.snippet_match:
+                flag = "✓"       # ligne réelle ET snippet cohérent
+            elif f.verified:
+                flag = "?"       # ligne réelle MAIS snippet qui ne colle pas
+            else:
+                flag = "≈"       # ligne inexistante
+            self._log(f"  [{flag}] L{f.line} {f.type} (conf {f.confidence:.0%}) "
+                      f": {f.reasoning[:90]}")
+        self.findings.extend(verified)
 
     def run(self):
         files = discover_files(self.source_dir)
@@ -328,6 +357,9 @@ def main():
     parser.add_argument("--host", default="http://localhost:11434")
     parser.add_argument("--source", default=DEFAULT_SOURCE)
     parser.add_argument("--out", default=DEFAULT_OUT)
+    parser.add_argument("--max-lines", type=int, default=120,
+                        help="lignes par bloc envoyé au modèle (réduis si le "
+                             "modèle plante sur de gros blocs)")
     parser.add_argument("--self-test", action="store_true",
                         help="teste le pipeline sans Ollama et quitte")
     args = parser.parse_args()
@@ -347,7 +379,7 @@ def main():
             "  3. ollama serve   (puis relance cette commande)\n"
         )
 
-    reasoner = Reasoner(client, source_dir=args.source)
+    reasoner = Reasoner(client, source_dir=args.source, max_lines=args.max_lines)
     reasoner.run()
     reasoner.save(args.out)
 

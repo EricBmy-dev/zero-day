@@ -12,6 +12,8 @@ Ollama par autre chose (llama.cpp, Transformers...) sans toucher au raisonneur.
 """
 
 import json
+import time
+
 import requests
 
 
@@ -21,14 +23,21 @@ class OllamaError(RuntimeError):
 
 class OllamaClient:
     def __init__(self, model="codellama", host="http://localhost:11434",
-                 temperature=0.1, num_ctx=8192, timeout=600):
+                 temperature=0.1, num_ctx=8192, num_predict=1024, timeout=600,
+                 max_retries=1):
         # temperature basse = réponses plus déterministes (on veut de la rigueur,
         # pas de la créativité, pour un audit de sécurité).
         self.model = model
         self.host = host.rstrip("/")
         self.temperature = temperature
         self.num_ctx = num_ctx          # taille de la fenêtre de contexte (en tokens)
+        self.num_predict = num_predict  # longueur MAX de la réponse (en tokens)
+        # Sans cette limite, un petit modèle qui "boucle" en essayant de
+        # produire du JSON parfait peut générer une réponse interminable et
+        # faire planter le serveur Ollama (vu en pratique : 500 Internal
+        # Server Error sur certains blocs de code).
         self.timeout = timeout          # un petit modèle sur CPU peut être lent
+        self.max_retries = max_retries  # un crash serveur est parfois ponctuel
 
     # --- vérification de disponibilité --------------------------------------
     def health(self):
@@ -64,26 +73,53 @@ class OllamaClient:
         On utilise l'option format='json' d'Ollama : elle force le modèle à ne
         produire que du JSON bien formé. C'est crucial avec les petits modèles,
         qui sinon noient le JSON dans du bavardage.
+
+        On retente une fois en cas d'erreur serveur (5xx) : un crash Ollama
+        est parfois ponctuel (mémoire, modèle qui "boucle" sur un bloc
+        particulier) et un deuxième essai suffit souvent.
         """
         payload = {
             "model": self.model,
             "format": "json",
             "stream": False,
-            "options": {"temperature": self.temperature, "num_ctx": self.num_ctx},
+            "options": {
+                "temperature": self.temperature,
+                "num_ctx": self.num_ctx,
+                "num_predict": self.num_predict,
+            },
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
         }
-        try:
-            resp = requests.post(f"{self.host}/api/chat", json=payload,
-                                 timeout=self.timeout)
-            resp.raise_for_status()
-        except requests.RequestException as e:
-            raise OllamaError(f"Échec de la requête à Ollama : {e}") from e
 
-        raw = resp.json().get("message", {}).get("content", "")
-        return parse_json_lenient(raw)
+        last_error = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                resp = requests.post(f"{self.host}/api/chat", json=payload,
+                                     timeout=self.timeout)
+                resp.raise_for_status()
+                raw = resp.json().get("message", {}).get("content", "")
+                return parse_json_lenient(raw)
+            except requests.exceptions.HTTPError as e:
+                # On récupère le corps de la réponse : Ollama y met souvent le
+                # vrai diagnostic (ex: "model requires more system memory").
+                detail = ""
+                try:
+                    detail = e.response.text[:300]
+                except Exception:
+                    pass
+                last_error = OllamaError(
+                    f"Erreur serveur Ollama ({e.response.status_code}) : "
+                    f"{detail or e}"
+                )
+            except requests.RequestException as e:
+                last_error = OllamaError(f"Échec de la requête à Ollama : {e}")
+
+            if attempt < self.max_retries:
+                time.sleep(1.0)
+
+        raise last_error
 
 
 def parse_json_lenient(raw):

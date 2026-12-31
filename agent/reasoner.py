@@ -348,10 +348,34 @@ def verify_findings(raw_findings, file_lines, rel_path, model_name):
         snippet = str(item.get("snippet", ""))[:300]
         match = exists and snippet_matches(source_line, snippet)
 
+        # Relocalisation par le SNIPPET : un petit modèle se trompe parfois de
+        # NUMÉRO de ligne (observé sur target3 : command-injection annoncée
+        # L134 dans un fichier de 123 lignes -> ligne inexistante -> le
+        # route_linker ne peut rien mapper -> C ne teste JAMAIS cette vraie
+        # faille). Si le numéro est faux (hors fichier ou snippet qui ne colle
+        # pas) MAIS que l'extrait de code cité correspond à UNE SEULE ligne du
+        # fichier, on corrige le numéro au lieu de perdre la trouvaille. Si
+        # l'extrait colle à plusieurs lignes (ambigu) ou à aucune, on ne touche
+        # à rien : mieux vaut une trouvaille douteuse qu'une relocalisation au
+        # petit bonheur.
+        relocated = False
+        if not match and snippet.strip():
+            hits = [i + 1 for i, l in enumerate(file_lines)
+                    if snippet_matches(l.strip(), snippet)]
+            if len(hits) == 1:
+                line = hits[0]
+                exists = True
+                source_line = file_lines[line - 1].strip()
+                match = True
+                relocated = True
+
         vtype = str(item.get("type", "unknown")).strip()
         confidence = float(item.get("confidence", 0.5) or 0.5)
         reasoning = str(item.get("reasoning", ""))[:500]
-        if not exists:
+        if relocated:
+            reasoning = (f"[ligne relocalisée {int(item.get('line', 0))}->{line} "
+                         f"via l'extrait de code] " + reasoning)
+        elif not exists:
             confidence *= 0.5          # ligne inexistante : forte suspicion
         elif not match:
             confidence *= 0.4          # ligne réelle mais snippet qui ne colle
@@ -609,6 +633,31 @@ def self_test():
               f"-> découpage par fonction multi-langage")
     else:
         print("  [i] tree-sitter absent : JS non testé (fallback fenêtre de lignes)")
+
+    # 3bis. relocalisation par snippet : B cite une ligne FAUSSE (hors
+    #       fichier) mais un extrait de code reconnaissable -> le numéro doit
+    #       être corrigé vers la vraie ligne (sinon la faille devient
+    #       intestable, comme la command-injection annoncée L134 sur target3).
+    reloc_src = ['const express = require("express");',
+                 'app.get("/x", (req, res) => {',
+                 '  execSync("echo " + req.query.text);',
+                 '});']
+    reloc = verify_findings(
+        [{"line": 99, "type": "command-injection",   # 99 n'existe pas (4 lignes)
+          "snippet": 'execSync("echo " + req.query.text);',
+          "reasoning": "entrée concaténée dans une commande shell", "confidence": 0.5}],
+        reloc_src, "reloc.js", "fake-model")
+    assert reloc[0].line == 3 and reloc[0].verified is True, (
+        f"la trouvaille aurait dû être relocalisée en L3 (obtenu L{reloc[0].line})")
+    assert "relocalisée" in reloc[0].reasoning
+    # ambiguïté : un snippet qui colle à PLUSIEURS lignes ne doit PAS être
+    # relocalisé au hasard (on préfère ne pas toucher).
+    amb_src = ['x = 1', 'x = 1', 'x = 1']
+    amb = verify_findings(
+        [{"line": 99, "type": "sqli", "snippet": "x = 1",
+          "reasoning": "", "confidence": 0.5}], amb_src, "amb.py", "fake-model")
+    assert amb[0].verified is False, "un snippet ambigu ne doit pas être relocalisé"
+    print("  [✓] relocalisation par snippet : ligne fausse corrigée, ambiguïté laissée")
 
     # 4. le prompt se REND sans erreur (attrape les accolades mal échappées
     #    dans la f-string : un `{x}` simple au lieu de `{{x}}` planterait en

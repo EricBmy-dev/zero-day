@@ -32,6 +32,16 @@ from flask import Flask, Response, render_template, request, jsonify
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from log_parser import classify_line
 
+import re
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+
+
+def _strip_ansi(text):
+    """Les logs de Flask/werkzeug colorisent parfois leur sortie (codes
+    ANSI) même quand elle est redirigée vers un pipe ; on les enlève avant
+    affichage, sinon ça pollue le panneau terminal avec des \\x1b[32m."""
+    return _ANSI_RE.sub("", text)
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.join(BASE_DIR, "..")
 TARGET_URL = "http://127.0.0.1:8000"
@@ -115,7 +125,7 @@ def stream_subprocess(cmd, stage, cwd=ROOT_DIR):
         state.current_proc = proc
 
     for line in proc.stdout:
-        event = classify_line(stage, line)
+        event = classify_line(stage, _strip_ansi(line))
         bus.publish(event)
 
     proc.wait()
@@ -152,7 +162,7 @@ def _ensure_target_running():
 
     def _drain():
         for line in proc.stdout:
-            bus.publish(classify_line("cible", line))
+            bus.publish(classify_line("cible", _strip_ansi(line)))
 
     threading.Thread(target=_drain, daemon=True).start()
 

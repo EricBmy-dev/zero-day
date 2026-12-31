@@ -2,87 +2,177 @@
 <html lang="fr">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>zeroday-lab — dashboard</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
   :root {
-    --bg: #0b0e14; --panel: #11151d; --border: #232a38;
-    --text: #d8dee9; --dim: #6b7688; --accent: #5eb3ff;
-    --suspect: #f0b429; --confirmed: #ff5c5c; --falsepos: #4c566a;
-    --done: #3fb950; --error: #ff5c5c;
+    --page: #f6f7fb;
+    --surface: #ffffff;
+    --border: #e7e9f0;
+    --border-soft: #eef0f5;
+    --text: #1a1d29;
+    --text-dim: #6b7085;
+    --text-faint: #9ba0b4;
+    --accent: #5b5ff1;
+    --accent-soft: #eef0fe;
+    --accent-ring: rgba(91, 95, 241, .18);
+    --suspect: #e8930c;
+    --suspect-bg: #fdf6e8;
+    --confirmed: #e5484d;
+    --confirmed-bg: #fdecec;
+    --falsepos: #8992a9;
+    --falsepos-bg: #f3f4f8;
+    --untestable: #c7962d;
+    --untestable-bg: #fbf3e2;
+    --done: #16a361;
+    --done-bg: #e9f8f1;
+    --shadow-sm: 0 1px 2px rgba(20, 22, 40, .04);
+    --shadow-md: 0 4px 16px rgba(20, 22, 40, .06);
+    --shadow-lg: 0 12px 32px rgba(20, 22, 40, .10);
+    --radius: 12px;
   }
   * { box-sizing: border-box; }
   body {
-    background: var(--bg); color: var(--text); margin: 0;
-    font-family: -apple-system, system-ui, sans-serif;
+    background: var(--page); color: var(--text); margin: 0;
+    font-family: "Inter", -apple-system, system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
   }
+  code, .mono { font-family: "JetBrains Mono", ui-monospace, Menlo, monospace; }
+
+  /* ---------- header ---------- */
   header {
-    display: flex; align-items: center; gap: 1rem;
-    padding: .9rem 1.2rem; border-bottom: 1px solid var(--border);
-    flex-wrap: wrap;
+    display: flex; align-items: center; gap: .85rem;
+    padding: .85rem 1.5rem; background: var(--surface);
+    border-bottom: 1px solid var(--border); flex-wrap: wrap;
+    box-shadow: var(--shadow-sm); position: sticky; top: 0; z-index: 10;
   }
-  header h1 { font-size: 1.05rem; margin: 0; font-weight: 600; }
-  header .sub { color: var(--dim); font-size: .8rem; }
+  .brand { display: flex; align-items: center; gap: .6rem; }
+  .brand .logo {
+    width: 32px; height: 32px; border-radius: 9px;
+    background: linear-gradient(135deg, var(--accent), #8b8ff6);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 15px; box-shadow: var(--shadow-sm);
+  }
+  .brand h1 { font-size: .95rem; margin: 0; font-weight: 700; letter-spacing: -.01em; }
+  .brand .sub { color: var(--text-faint); font-size: .72rem; font-weight: 500; margin-top: 1px; }
   .spacer { flex: 1; }
+
+  .stat-pill {
+    display: flex; align-items: center; gap: .4rem;
+    padding: .35rem .7rem; border-radius: 999px; font-size: .78rem; font-weight: 600;
+    background: var(--page); border: 1px solid var(--border-soft); color: var(--text-dim);
+    transition: all .2s;
+  }
+  .stat-pill .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--falsepos); }
+  .stat-pill.confirmed { color: var(--confirmed); } .stat-pill.confirmed .dot { background: var(--confirmed); }
+  .stat-pill.suspect { color: var(--suspect); } .stat-pill.suspect .dot { background: var(--suspect); }
+
   #status-badge {
-    padding: .25rem .7rem; border-radius: 999px; font-size: .8rem;
-    border: 1px solid var(--border); background: #1a2030;
+    padding: .35rem .75rem; border-radius: 999px; font-size: .78rem; font-weight: 600;
+    border: 1px solid var(--border-soft); background: var(--page); color: var(--text-dim);
+    display: flex; align-items: center; gap: .4rem;
   }
-  #status-badge[data-s="en_cours"] { color: var(--accent); border-color: var(--accent); }
-  #status-badge[data-s="terminé"] { color: var(--done); border-color: var(--done); }
-  #status-badge[data-s="erreur"], #status-badge[data-s="arrêté"] { color: var(--error); border-color: var(--error); }
-  label { font-size: .85rem; color: var(--dim); display: flex; align-items: center; gap: .35rem; }
+  #status-badge::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--text-faint); }
+  #status-badge[data-s="en_cours"] { color: var(--accent); background: var(--accent-soft); }
+  #status-badge[data-s="en_cours"]::before { background: var(--accent); animation: pulse 1.4s infinite; }
+  #status-badge[data-s="terminé"] { color: var(--done); background: var(--done-bg); }
+  #status-badge[data-s="terminé"]::before { background: var(--done); }
+  #status-badge[data-s="erreur"], #status-badge[data-s="arrêté"] { color: var(--confirmed); background: var(--confirmed-bg); }
+  #status-badge[data-s="erreur"]::before, #status-badge[data-s="arrêté"]::before { background: var(--confirmed); }
+  @keyframes pulse { 0%,100% { box-shadow: 0 0 0 0 var(--accent-ring); } 50% { box-shadow: 0 0 0 4px var(--accent-ring); } }
+
+  label.toggle { font-size: .8rem; color: var(--text-dim); display: flex; align-items: center; gap: .4rem; font-weight: 500; cursor: pointer; }
+  input[type=checkbox] { accent-color: var(--accent); width: 15px; height: 15px; cursor: pointer; }
   input[type=text] {
-    background: #1a2030; border: 1px solid var(--border); color: var(--text);
-    border-radius: 6px; padding: .3rem .5rem; font-size: .85rem; width: 9rem;
+    background: var(--page); border: 1px solid var(--border); color: var(--text);
+    border-radius: 8px; padding: .4rem .6rem; font-size: .8rem; width: 9rem;
+    font-family: inherit; transition: border-color .15s;
   }
+  input[type=text]:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-ring); }
+
   button {
-    background: var(--accent); color: #06111f; border: none; border-radius: 6px;
-    padding: .45rem 1rem; font-weight: 600; cursor: pointer; font-size: .85rem;
+    border: none; border-radius: 8px; padding: .5rem 1.05rem; font-weight: 600;
+    cursor: pointer; font-size: .82rem; font-family: inherit; transition: all .15s;
+    display: inline-flex; align-items: center; gap: .4rem;
   }
-  button#stop-btn { background: #2a1920; color: var(--error); border: 1px solid var(--error); }
-  button:disabled { opacity: .4; cursor: not-allowed; }
+  button#start-btn { background: var(--accent); color: #fff; box-shadow: var(--shadow-sm); }
+  button#start-btn:hover:not(:disabled) { background: #4c50e0; box-shadow: var(--shadow-md); transform: translateY(-1px); }
+  button#stop-btn { background: var(--surface); color: var(--confirmed); border: 1px solid #f3c6c7; }
+  button#stop-btn:hover:not(:disabled) { background: var(--confirmed-bg); }
+  button:disabled { opacity: .4; cursor: not-allowed; transform: none !important; }
 
-  main { display: grid; grid-template-columns: 1fr 1fr; gap: 0; height: calc(100vh - 62px); }
-  section { overflow-y: auto; padding: 1rem; }
-  #findings { border-right: 1px solid var(--border); }
+  /* ---------- layout ---------- */
+  main { display: grid; grid-template-columns: 1fr 1fr; gap: 1.1rem; padding: 1.1rem 1.5rem; height: calc(100vh - 68px); }
+  .panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); display: flex; flex-direction: column; overflow: hidden; box-shadow: var(--shadow-sm); }
+  .panel-head { padding: .75rem 1rem; border-bottom: 1px solid var(--border-soft); font-size: .78rem; font-weight: 700; color: var(--text-dim); text-transform: uppercase; letter-spacing: .04em; display: flex; align-items: center; gap: .5rem; flex-shrink: 0; }
+  .panel-body { flex: 1; overflow-y: auto; padding: .9rem; }
+
+  /* ---------- terminal (console card, macOS-style chrome) ---------- */
+  .console .panel-head { background: #1b1e2b; border-bottom: 1px solid #2a2e40; }
+  .console-dots { display: flex; gap: 6px; }
+  .console-dots span { width: 10px; height: 10px; border-radius: 50%; }
+  .console-dots span:nth-child(1) { background: #ff5f57; }
+  .console-dots span:nth-child(2) { background: #febc2e; }
+  .console-dots span:nth-child(3) { background: #28c840; }
+  .console .panel-head .title { color: #9aa0b8; font-weight: 600; text-transform: none; letter-spacing: 0; margin-left: .3rem; }
   #terminal {
-    background: #05070b; font-family: ui-monospace, "SF Mono", Menlo, monospace;
-    font-size: .78rem; line-height: 1.5; white-space: pre-wrap; word-break: break-all;
+    background: #14161f; color: #c6cbe0; font-family: "JetBrains Mono", ui-monospace, monospace;
+    font-size: .76rem; line-height: 1.65; white-space: pre-wrap; word-break: break-all;
   }
-  #terminal .line { padding: .05rem 0; }
-  #terminal .lvl-error { color: var(--error); }
-  #terminal .lvl-debug { color: var(--dim); }
-  #terminal .lvl-done { color: var(--done); font-weight: 600; }
+  #terminal .line { padding: .04rem 0; }
+  #terminal .lvl-error { color: #ff8585; }
+  #terminal .lvl-debug { color: #5e6279; }
+  #terminal .lvl-done { color: #5ed9a3; font-weight: 600; }
 
+  /* ---------- finding cards ---------- */
   .card {
-    border: 1px solid var(--border); border-left-width: 4px; border-radius: 8px;
-    padding: .6rem .8rem; margin-bottom: .6rem; background: var(--panel);
-    font-size: .85rem; animation: fadein .25s ease-out;
+    border: 1px solid var(--border-soft); border-left-width: 3px; border-radius: 9px;
+    padding: .65rem .85rem; margin-bottom: .55rem; background: var(--surface);
+    font-size: .84rem; line-height: 1.45; animation: slidein .28s cubic-bezier(.16,1,.3,1);
+    box-shadow: var(--shadow-sm);
   }
-  @keyframes fadein { from { opacity: 0; transform: translateY(-3px);} to { opacity: 1; transform: none;} }
-  .card .meta { color: var(--dim); font-size: .72rem; margin-bottom: .25rem; text-transform: uppercase; letter-spacing: .03em; }
+  @keyframes slidein { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+  .card .meta { color: var(--text-faint); font-size: .7rem; margin-bottom: .3rem; text-transform: uppercase; letter-spacing: .04em; font-weight: 700; display: flex; align-items: center; gap: .4rem; }
   .card .body { color: var(--text); }
-  .card.section { border-left-color: var(--dim); background: transparent; color: var(--dim); font-size: .78rem; padding: .3rem .8rem; }
-  .card.suspect { border-left-color: var(--suspect); }
-  .card.reasoner_finding { border-left-color: var(--accent); }
-  .card.verdict-confirmed { border-left-color: var(--confirmed); background: #1f1012; }
-  .card.verdict-falsepos { border-left-color: var(--falsepos); opacity: .7; }
-  .card.verdict-untestable { border-left-color: var(--suspect); opacity: .8; }
-  .card.system { border-left-color: var(--accent); font-size: .8rem; }
-  .badge { display: inline-block; padding: .05rem .4rem; border-radius: 4px; font-size: .68rem; font-weight: 700; margin-right: .4rem; }
-  .badge.fuzzer { background: #3a2e12; color: var(--suspect); }
-  .badge.reasoner { background: #12263a; color: var(--accent); }
-  .badge.validator { background: #2a1920; color: var(--confirmed); }
-  .empty-hint { color: var(--dim); font-size: .85rem; padding: 2rem 1rem; text-align: center; }
+  .card .body code { background: var(--accent-soft); color: var(--accent); padding: .05rem .35rem; border-radius: 4px; font-size: .82em; }
+
+  .card.section { border: none; border-bottom: 1px solid var(--border-soft); border-radius: 0; background: transparent; color: var(--text-faint); font-size: .74rem; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; padding: .5rem .2rem; margin: .4rem 0 .3rem; box-shadow: none; }
+  .card.suspect { border-left-color: var(--suspect); background: var(--suspect-bg); }
+  .card.reasoner_finding { border-left-color: var(--accent); background: var(--accent-soft); }
+  .card.verdict-confirmed { border-left-color: var(--confirmed); background: var(--confirmed-bg); }
+  .card.verdict-falsepos { border-left-color: var(--falsepos); background: var(--falsepos-bg); opacity: .85; }
+  .card.verdict-untestable { border-left-color: var(--untestable); background: var(--untestable-bg); }
+  .card.system { border-left-color: var(--text-faint); background: transparent; box-shadow: none; color: var(--text-dim); font-size: .8rem; }
+
+  .badge { display: inline-flex; align-items: center; padding: .1rem .45rem; border-radius: 5px; font-size: .66rem; font-weight: 800; letter-spacing: .02em; }
+  .badge.fuzzer { background: #fdf0d5; color: #b4690e; }
+  .badge.reasoner { background: #e4e5fd; color: #4c50e0; }
+  .badge.validator { background: #fbdfe0; color: #c22a30; }
+
+  .empty-hint { color: var(--text-faint); font-size: .85rem; padding: 3rem 1rem; text-align: center; }
+  .empty-hint .big { font-size: 1.8rem; display: block; margin-bottom: .5rem; }
 </style>
 </head>
 <body>
 
 <header>
-  <h1>🔬 zeroday-lab</h1>
-  <span class="sub">dashboard de recherche — 100% local</span>
+  <div class="brand">
+    <div class="logo">🔬</div>
+    <div>
+      <h1>zeroday-lab</h1>
+      <div class="sub">dashboard de recherche · 100% local</div>
+    </div>
+  </div>
+
   <div class="spacer"></div>
-  <label><input type="checkbox" id="include-reasoner"> inclure le cerveau B (LLM)</label>
+
+  <span class="stat-pill confirmed" id="stat-confirmed"><span class="dot"></span><span id="stat-confirmed-n">0</span> confirmées</span>
+  <span class="stat-pill suspect" id="stat-suspect"><span class="dot"></span><span id="stat-suspect-n">0</span> soupçons</span>
+
+  <label class="toggle"><input type="checkbox" id="include-reasoner"> cerveau B (LLM)</label>
   <input type="text" id="model-input" value="qwen2.5-coder" title="modèle Ollama">
   <button id="start-btn">▶ Démarrer le scan</button>
   <button id="stop-btn" disabled>■ Arrêter</button>
@@ -90,10 +180,20 @@
 </header>
 
 <main>
-  <section id="findings">
-    <div class="empty-hint">Les trouvailles d'A, B et C apparaîtront ici en direct.</div>
-  </section>
-  <section id="terminal"></section>
+  <div class="panel">
+    <div class="panel-head">🧩 Trouvailles</div>
+    <section id="findings" class="panel-body">
+      <div class="empty-hint"><span class="big">🕵️</span>Les trouvailles d'A, B et C apparaîtront ici en direct.</div>
+    </section>
+  </div>
+
+  <div class="panel console">
+    <div class="panel-head">
+      <div class="console-dots"><span></span><span></span><span></span></div>
+      <span class="title">terminal — sortie brute</span>
+    </div>
+    <section id="terminal" class="panel-body"></section>
+  </div>
 </main>
 
 <script>
@@ -102,7 +202,11 @@ const terminalEl = document.getElementById('terminal');
 const statusBadge = document.getElementById('status-badge');
 const startBtn = document.getElementById('start-btn');
 const stopBtn = document.getElementById('stop-btn');
+const statConfirmedN = document.getElementById('stat-confirmed-n');
+const statSuspectN = document.getElementById('stat-suspect-n');
 let gotFirstFinding = false;
+let countConfirmed = 0;
+let countSuspect = 0;
 
 function escapeHtml(s) {
   return (s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -140,6 +244,7 @@ function renderEvent(ev) {
   if (ev.level === 'section') {
     addFindingCard('section', `${stageBadge(ev.stage)} ${escapeHtml(ev.text.replace(/={2,}/g, '').trim())}`);
   } else if (ev.level === 'suspect') {
+    countSuspect++; statSuspectN.textContent = countSuspect;
     addFindingCard('suspect',
       `<div class="meta">${stageBadge(ev.stage)} soupçon · ${escapeHtml(ev.type)} · confiance ${escapeHtml(ev.conf)}%</div>
        <div class="body">param <code>${escapeHtml(ev.param)}</code>, payload ${escapeHtml(ev.payload)}</div>`);
@@ -153,6 +258,7 @@ function renderEvent(ev) {
     const isUntestable = ev.verdict === 'NON TESTABLE';
     const cls = isConfirmed ? 'verdict-confirmed' : (isUntestable ? 'verdict-untestable' : 'verdict-falsepos');
     const icon = isConfirmed ? '🔴' : (isUntestable ? '❓' : '⚪');
+    if (isConfirmed) { countConfirmed++; statConfirmedN.textContent = countConfirmed; }
     addFindingCard(cls,
       `<div class="meta">${stageBadge(ev.stage)} ${icon} ${escapeHtml(ev.verdict)}</div>
        <div class="body">${escapeHtml(ev.reasoning)}</div>`);
@@ -186,7 +292,9 @@ setInterval(refreshStatus, 2000);
 
 startBtn.addEventListener('click', async () => {
   gotFirstFinding = false;
-  findingsEl.innerHTML = '<div class="empty-hint">Scan en cours…</div>';
+  countConfirmed = 0; countSuspect = 0;
+  statConfirmedN.textContent = '0'; statSuspectN.textContent = '0';
+  findingsEl.innerHTML = '<div class="empty-hint"><span class="big">⏳</span>Scan en cours…</div>';
   terminalEl.innerHTML = '';
   setStatus('en_cours');
   const r = await fetch('/start', {

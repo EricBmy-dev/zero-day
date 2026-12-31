@@ -285,14 +285,44 @@ def _express_params(body_text):
     return out
 
 
+# En-têtes HTTP STANDARD qui ne sont PAS une identité d'utilisateur : les
+# lire et varier la réponse en fonction est un comportement NORMAL (Range ->
+# 206, Host reflété, négociation de contenu…), pas une authentification cassée.
+# Sans cette exclusion, le contrôle systématique de C criait « FAILLE » sur
+# /video (Range) et /.well-known/passkey-endpoints (Host) — faux positifs
+# observés sur le vrai Juice Shop. On ne garde comme « identité » que ce qui
+# sert plausiblement à identifier un utilisateur (cookies, et en-têtes de type
+# authorization / x-user / token…).
+_NON_IDENTITY_HEADERS = {
+    "host", "range", "referer", "referrer", "origin", "user-agent", "accept",
+    "accept-encoding", "accept-language", "accept-charset", "content-type",
+    "content-length", "connection", "cache-control", "pragma", "dnt",
+    "upgrade-insecure-requests", "if-none-match", "if-modified-since",
+    "if-range", "te", "trailer", "transfer-encoding", "via", "forwarded",
+    "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip",
+    "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site", "sec-fetch-user",
+    "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "priority",
+}
+
+
+def _is_identity_header(name):
+    """Un en-tête compte comme identité seulement s'il n'est pas un en-tête
+    HTTP standard. Conservateur : tout en-tête inconnu/custom (ex: x-user,
+    x-api-key, authorization) reste considéré comme une identité possible."""
+    return name.lower() not in _NON_IDENTITY_HEADERS
+
+
 def _express_identity(body_text):
     out = set()
     for src, dot, brk in EXPRESS_IDENTITY_RE.findall(body_text):
         name = dot or brk
-        kind = "cookies" if src in ("cookies", "signedCookies") else "headers"
-        out.add((kind, name))
+        if src in ("cookies", "signedCookies"):
+            out.add(("cookies", name))               # un cookie = toujours une identité
+        elif _is_identity_header(name):
+            out.add(("headers", name))
     for name in EXPRESS_GET_RE.findall(body_text):
-        out.add(("headers", name))
+        if _is_identity_header(name):
+            out.add(("headers", name))
     return out
 
 
@@ -724,6 +754,17 @@ def self_test():
         assert {"/a", "/b"} <= {r.path for r in allr}
         print("  [✓] Express cross-fichier : routes/login.ts -> POST /rest/user/login "
               "(params résolus dans le fichier handler) ; chemins en tableau gérés")
+
+        # en-têtes HTTP standard != identité (faux positifs vus sur Juice Shop :
+        # /video via Range, passkey-endpoints via Host).
+        ident = _express_identity(
+            'req.headers.range; req.headers.host; req.get("Referer"); '
+            'req.headers["x-user"]; req.cookies.token;')
+        assert ("headers", "range") not in ident and ("headers", "host") not in ident
+        assert ("headers", "Referer") not in ident
+        assert ("headers", "x-user") in ident and ("cookies", "token") in ident
+        print("  [✓] identité : en-têtes standard (Range/Host/Referer) exclus, "
+              "x-user et cookie token gardés")
     else:
         print("  [i] tree-sitter absent : adaptateur Express non testé")
 

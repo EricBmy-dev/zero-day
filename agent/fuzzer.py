@@ -13,7 +13,7 @@ Boucle de travail, pour chaque point d'injection :
             avec le raisonnement (ce qu'on a envoyé, ce qu'on a observé).
 
 Usage :
-    python agent/fuzzer.py --url http://127.0.0.1:5000
+    python agent/fuzzer.py --url http://127.0.0.1:8000
 
 Le fuzzer ne fait que PARLER HTTP à la cible : il ne lit pas le code source
 (ça, c'est la Partie B). Il ne détruit rien : il observe des réactions.
@@ -174,7 +174,7 @@ class Fuzzer:
 # ---------------------------------------------------------------------------
 def main():
     parser = argparse.ArgumentParser(description="Fuzzer du labo zero-day (partie A)")
-    parser.add_argument("--url", default="http://127.0.0.1:5000",
+    parser.add_argument("--url", default="http://127.0.0.1:8000",
                         help="URL de la cible LOCALE")
     parser.add_argument("--delay", type=float, default=0.0,
                         help="pause (s) entre requêtes")

@@ -58,10 +58,10 @@ Ou manuellement, dans deux terminaux :
 
 ```bash
 # Terminal 1 : la cible
-python target/app.py            # -> http://127.0.0.1:5000
+python target/app.py            # -> http://127.0.0.1:8000
 
 # Terminal 2 : le fuzzer
-python agent/fuzzer.py --url http://127.0.0.1:5000
+python agent/fuzzer.py --url http://127.0.0.1:8000
 ```
 
 Les failles suspectées sont écrites dans `data/findings_fuzzer.json`.

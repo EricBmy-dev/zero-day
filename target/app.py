@@ -5,7 +5,7 @@ C'est un petit réseau social fictif ("MiniSocial") qui tourne EN LOCAL
 uniquement. Il sert de terrain d'entraînement pour l'agent chercheur.
 
     >>> python target/app.py
-    -> http://127.0.0.1:5000
+    -> http://127.0.0.1:8000
 
 ⚠️  Cette application contient des failles VOLONTAIRES. Ne jamais l'exposer
     sur Internet, ne jamais déployer ce code en production.
@@ -161,4 +161,4 @@ def guestbook():
 if __name__ == "__main__":
     db.init_db()
     # host=127.0.0.1 : accessible UNIQUEMENT depuis ta machine. Jamais 0.0.0.0.
-    app.run(host="127.0.0.1", port=5000, debug=False)
+    app.run(host="127.0.0.1", port=8000, debug=False)

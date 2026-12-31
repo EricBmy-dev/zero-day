@@ -102,10 +102,26 @@ class CodeFinding:
 # ---------------------------------------------------------------------------
 # Étape 1 & 2 : lecture et découpage
 # ---------------------------------------------------------------------------
+# Dossiers de dépendances tierces / artefacts de build : on n'audite PAS leur
+# code (ce n'est pas celui de l'appli ; c'est lent et plein de faux positifs).
+# On élague la descente de os.walk dessus.
+SKIP_DIRS = {
+    "node_modules", ".git", ".venv", "venv", "__pycache__",
+    "dist", "build", "vendor", ".next", ".nuxt", "bower_components",
+    "site-packages", "target",    # 'target' = dossier de build Rust/Java (pas nos cibles target/ target2/)
+}
+
+
 def discover_files(source_dir):
-    """Liste récursivement les fichiers auditables sous source_dir."""
+    """Liste récursivement les fichiers auditables sous source_dir, en
+    sautant les dossiers de dépendances et de build (node_modules, .git…).
+
+    Le dossier racine passé en --source n'est jamais élagué : os.walk ne liste
+    dans `dirs` que les SOUS-dossiers, donc passer --source target/ (ou un
+    dossier de build Rust nommé 'target') fonctionne sans cas particulier."""
     files = []
-    for root, _dirs, names in os.walk(source_dir):
+    for root, dirs, names in os.walk(source_dir):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]   # os.walk ne descend pas dedans
         for name in names:
             if name.endswith(SOURCE_EXTENSIONS):
                 files.append(os.path.join(root, name))

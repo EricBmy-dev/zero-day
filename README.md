@@ -53,10 +53,20 @@ Les 3 "cerveaux" de l'agent (plan global) :
 
 ```bash
 cd zeroday-lab
-python -m venv .venv
+python3 -m venv .venv            # Python >= 3.10 recommandé (voir ci-dessous)
 source .venv/bin/activate        # Windows : .venv\Scripts\activate
 pip install -r requirements.txt
 ```
+
+> **Version de Python.** Les cibles Python (`target/`, `target2/`) marchent
+> dès **3.9** — l'adaptateur Flask utilise le module `ast` de la stdlib. Mais
+> l'analyse d'un **autre langage** (ex: `target3/` en JS) a besoin de
+> tree-sitter, qui exige **Python ≥ 3.10**. Sur 3.9, `pip install` ignore
+> proprement tree-sitter : le raisonneur B fonctionne encore (il retombe sur
+> un découpage par lignes), mais la détection de routes non-Python est
+> désactivée et le moteur l'**annonce** au lieu d'échouer en silence. Pour le
+> support multi-langage complet, crée le venv avec un Python ≥ 3.10
+> (`python3.11 -m venv .venv`, par exemple).
 
 ## Lancer
 

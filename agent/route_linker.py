@@ -290,10 +290,18 @@ def _adapter_for(name):
     return None
 
 
+EXPRESS_EXTS = {".js", ".jsx", ".mjs", ".cjs", ".ts"}
+
+
 def build_route_index(source_dir):
     """Liste des routes trouvées sous source_dir, tous frameworks confondus :
-    chaque fichier est confié à l'adaptateur qui gère son extension."""
+    chaque fichier est confié à l'adaptateur qui gère son extension.
+
+    Si des fichiers JS/TS sont présents mais que tree-sitter manque (il porte
+    l'extracteur Express), on AVERTIT au lieu d'échouer en silence : sinon
+    l'absence d'une dépendance ressemble à « le moteur n'a rien trouvé »."""
     routes = []
+    saw_express_file = False
     base = os.path.join(source_dir, "..")
     for root, _dirs, names in os.walk(source_dir):
         if "node_modules" in root.split(os.sep):
@@ -302,11 +310,19 @@ def build_route_index(source_dir):
             extractor = _adapter_for(name)
             if extractor is None:
                 continue
+            if os.path.splitext(name)[1].lower() in EXPRESS_EXTS:
+                saw_express_file = True
             path = os.path.join(root, name)
             rel = os.path.relpath(path, base)
             with open(path, "r", encoding="utf-8", errors="replace") as fh:
                 text = fh.read()
             routes.extend(extractor(text, rel))
+
+    if saw_express_file and not langsupport.tree_sitter_available():
+        print("[route_linker] ⚠️  des fichiers JS/TS sont présents mais "
+              "tree-sitter est introuvable : l'extracteur Express est "
+              "DÉSACTIVÉ, aucune route JS ne sera détectée. "
+              "Installe les dépendances : pip install -r requirements.txt")
     return routes
 
 

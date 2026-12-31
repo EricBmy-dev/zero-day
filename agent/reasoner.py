@@ -417,6 +417,14 @@ class Reasoner:
         files = discover_files(self.source_dir)
         self._log(f"[reasoner] {len(files)} fichier(s) à auditer avec "
                   f"« {self.client.model} »")
+        # Si tree-sitter manque, le découpage par fonction retombe sur un
+        # découpage par fenêtre de lignes : ça marche, mais le risque de
+        # diluer deux failles proches dans un même bloc revient. On le dit.
+        known = [f for f in files if langsupport.lang_for_path(f)]
+        if known and not langsupport.tree_sitter_available():
+            self._log("[reasoner] ⚠️  tree-sitter introuvable : découpage par "
+                      "fonction désactivé (repli sur découpage par lignes). "
+                      "Installe : pip install -r requirements.txt")
         for path in files:
             self.analyze_file(path)
         self.findings = dedupe(self.findings)

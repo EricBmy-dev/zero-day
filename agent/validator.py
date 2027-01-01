@@ -40,6 +40,7 @@ import argparse
 import json
 import os
 import random
+import re
 import time
 from dataclasses import dataclass, asdict, field
 
@@ -47,7 +48,7 @@ import requests
 
 from route_linker import (
     build_route_index, find_routes_for_finding, candidate_params, identity_routes,
-    concrete_path,
+    concrete_path, path_with_param,
 )
 
 
@@ -94,17 +95,20 @@ def load_suspects(fuzzer_path, reasoner_path, source_dir=DEFAULT_SOURCE):
     """
     suspects = {}
 
-    def _add(method, path, param, vtype, who, body_kind="form"):
+    # priorité si une même cible est vue via plusieurs transports : le plus
+    # spécifique gagne (un param de chemin N'EST pas un param de corps ; une
+    # API REST lit du JSON plutôt que du form).
+    _PARAM_IN_RANK = {"query": 0, "form": 1, "json": 2, "path": 3}
+
+    def _add(method, path, param, vtype, who, param_in="query"):
         key = (method, path, param, vtype)
         s = suspects.setdefault(key, {
             "method": method, "path": path, "param": param,
-            "type": vtype, "suspected_by": set(), "body_kind": body_kind,
+            "type": vtype, "suspected_by": set(), "param_in": param_in,
         })
         s["suspected_by"].add(who)
-        # Une route REST (Express) lit un corps JSON : si une cible est vue à
-        # la fois via form et json, json l'emporte (plus courant en API).
-        if body_kind == "json":
-            s["body_kind"] = "json"
+        if _PARAM_IN_RANK[param_in] > _PARAM_IN_RANK[s["param_in"]]:
+            s["param_in"] = param_in
 
     if os.path.exists(fuzzer_path):
         with open(fuzzer_path, "r", encoding="utf-8") as fh:
@@ -114,7 +118,8 @@ def load_suspects(fuzzer_path, reasoner_path, source_dir=DEFAULT_SOURCE):
                 vtype = sig["type"]
                 if vtype not in PROBES:
                     continue        # pas de sonde pour ce type -> on ignore
-                _add(f["method"], f["path"], f["param"], vtype, "fuzzer")
+                _add(f["method"], f["path"], f["param"], vtype, "fuzzer",
+                     "query" if f["method"].upper() == "GET" else "form")
 
     if os.path.exists(reasoner_path):
         with open(reasoner_path, "r", encoding="utf-8") as fh:
@@ -127,10 +132,12 @@ def load_suspects(fuzzer_path, reasoner_path, source_dir=DEFAULT_SOURCE):
             if vtype not in PROBES:
                 continue
             for route in find_routes_for_finding(f["file"], f["line"], routes):
-                body_kind = "json" if route.framework == "express" else "form"
-                for method, param in candidate_params(route):
-                    _add(method, concrete_path(route.path), param, vtype,
-                        f"reasoner (L{f['line']} {f['file']} -> route)", body_kind)
+                for method, param, param_in in candidate_params(route):
+                    # un param de CHEMIN a besoin du chemin BRUT (avec ':name')
+                    # pour y injecter ; les autres, du chemin concret.
+                    path = route.path if param_in == "path" else concrete_path(route.path)
+                    _add(method, path, param, vtype,
+                         f"reasoner (L{f['line']} {f['file']} -> route)", param_in)
 
         reasoner_types = {f["type"] for f in verified}
         for key, s in suspects.items():
@@ -161,29 +168,42 @@ def _origin_label(suspected_by):
 # ---------------------------------------------------------------------------
 # Étape 2 : les sondes de preuve, une par type de faille
 # ---------------------------------------------------------------------------
-def _send(session, base_url, method, path, param, value, fixed=None, body_kind="form"):
-    """Envoie une requête en plaçant `value` dans `param`.
+def _send(session, base_url, method, path, param, value, fixed=None, param_in="query"):
+    """Envoie une requête en plaçant `value` dans `param`, selon `param_in` :
 
-    body_kind décide de l'encodage du corps pour un non-GET : "form"
-    (application/x-www-form-urlencoded, ex: Flask request.form) ou "json"
-    (application/json, ex: une API REST Express qui lit req.body via
-    express.json). C'est indispensable sur une vraie API : envoyer du form à
-    une route qui n'écoute que du JSON laisserait req.body.param VIDE, et la
-    preuve conclurait à tort « FAUX POSITIF » (faux négatif de C)."""
+      - "query" : ?param=value (transporté en querystring, pour GET)
+      - "form"  : corps application/x-www-form-urlencoded (Flask request.form)
+      - "json"  : corps application/json (API REST Express, req.body)
+      - "path"  : value injectée DANS un segment de chemin (ex: '/ftp/:file'
+                  -> '/ftp/<value>'), pour une traversée de répertoire. `path`
+                  doit alors contenir les ':name' bruts (route.path).
+
+    Choisir le bon transport est indispensable sur une vraie appli : envoyer
+    du form à une route qui ne lit que du JSON, ou en query un paramètre qui
+    vit dans le chemin, laisserait l'entrée VIDE et la preuve conclurait à
+    tort « FAUX POSITIF » (faux négatif de C)."""
+    m = (method or "GET").upper()
+    sender = {"GET": session.get, "POST": session.post, "PUT": session.put,
+              "PATCH": session.patch, "DELETE": session.delete}.get(m, session.get)
+
+    if param_in == "path":
+        # `path` est le chemin BRUT (avec ':name') ; value déjà encodée par
+        # l'appelant, on ne ré-encode pas le chemin.
+        url = base_url.rstrip("/") + path_with_param(path, param, value)
+        return sender(url, timeout=10)
+
+    # pour les autres, `path` arrive déjà concret (sans ':name').
     url = base_url.rstrip("/") + path
     data = dict(fixed or {})
     data[param] = value
-    m = (method or "GET").upper()
-    if m == "GET":
-        return session.get(url, params=data, timeout=10)
-    sender = {"POST": session.post, "PUT": session.put,
-              "PATCH": session.patch, "DELETE": session.delete}.get(m, session.post)
-    if body_kind == "json":
+    if param_in == "query":
+        return sender(url, params=data, timeout=10)
+    if param_in == "json":
         return sender(url, json=data, timeout=10)
-    return sender(url, data=data, timeout=10)
+    return sender(url, data=data, timeout=10)   # "form"
 
 
-def probe_sqli(session, base_url, method, path, param, fixed=None, body_kind="form"):
+def probe_sqli(session, base_url, method, path, param, fixed=None, param_in="query"):
     """Preuve booléenne d'injection SQL — ne suppose RIEN du schéma de la
     base. Un payload toujours-vrai et un payload toujours-faux doivent
     produire des réponses nettement différentes si l'entrée contrôle
@@ -199,8 +219,8 @@ def probe_sqli(session, base_url, method, path, param, fixed=None, body_kind="fo
     true_payload = "' OR '1'='1' -- "
     false_payload = "' AND '1'='2' -- "
     try:
-        r_true = _send(session, base_url, method, path, param, true_payload, fixed, body_kind)
-        r_false = _send(session, base_url, method, path, param, false_payload, fixed, body_kind)
+        r_true = _send(session, base_url, method, path, param, true_payload, fixed, param_in)
+        r_false = _send(session, base_url, method, path, param, false_payload, fixed, param_in)
     except requests.RequestException as e:
         return "NON TESTABLE", f"Erreur réseau pendant la preuve : {e}", {}
 
@@ -230,7 +250,7 @@ def probe_sqli(session, base_url, method, path, param, fixed=None, body_kind="fo
     ), proof
 
 
-def probe_xss(session, base_url, method, path, param, fixed=None, body_kind="form"):
+def probe_xss(session, base_url, method, path, param, fixed=None, param_in="query"):
     """Preuve directe de XSS réfléchi ou stocké : le payload (avec un
     marqueur unique, pour éviter tout faux positif par coïncidence) doit
     ressortir TEL QUEL, non échappé, dans le HTML renvoyé."""
@@ -238,10 +258,10 @@ def probe_xss(session, base_url, method, path, param, fixed=None, body_kind="for
     payload = f"<script>/*{marker}*/alert(1)</script>"
 
     try:
-        r = _send(session, base_url, method, path, param, payload, fixed, body_kind)
+        r = _send(session, base_url, method, path, param, payload, fixed, param_in)
         # Pour un formulaire POST (ex: livre d'or), le payload est stocké :
         # il faut recharger la page en GET pour voir s'il ressort.
-        page = session.get(base_url.rstrip("/") + path, timeout=10) if method == "POST" else r
+        page = session.get(base_url.rstrip("/") + concrete_path(path), timeout=10) if method == "POST" else r
     except requests.RequestException as e:
         return "NON TESTABLE", f"Erreur réseau pendant la preuve : {e}", {}
 
@@ -269,7 +289,7 @@ def probe_xss(session, base_url, method, path, param, fixed=None, body_kind="for
     ), proof
 
 
-def probe_command_injection(session, base_url, method, path, param, fixed=None, body_kind="form"):
+def probe_command_injection(session, base_url, method, path, param, fixed=None, param_in="query"):
     """Preuve SÛRE et NON DESTRUCTIVE d'injection de commande système.
 
     On n'exécute RIEN de dangereux : pas de lecture de fichier, pas de
@@ -304,11 +324,11 @@ def probe_command_injection(session, base_url, method, path, param, fixed=None, 
     tried = []
     for payload in payloads:
         try:
-            r = _send(session, base_url, method, path, param, payload, fixed, body_kind)
+            r = _send(session, base_url, method, path, param, payload, fixed, param_in)
         except requests.RequestException:
             continue
         page_txt = r.text if method == "GET" else (
-            session.get(base_url.rstrip("/") + path, timeout=10).text)
+            session.get(base_url.rstrip("/") + concrete_path(path), timeout=10).text)
         tried.append(payload)
         if expected in page_txt:
             idx = page_txt.find(expected)
@@ -398,11 +418,79 @@ def probe_broken_auth_route(base_url, route):
     ), {}
 
 
+# Signature STRUCTURELLE de /etc/passwd (root, uid 0, gid 0) : quasi aucun
+# faux positif, et ne révèle rien de sensible (pas de mot de passe — ceux-ci
+# sont dans /etc/shadow, que cette sonde ne touche JAMAIS).
+_PASSWD_SIG = re.compile(r"root:[^:\n]*:0:0:")
+
+
+def probe_path_traversal(session, base_url, method, path, param, fixed=None, param_in="query"):
+    """Preuve SÛRE et NON DESTRUCTIVE de traversée de répertoire / lecture de
+    fichier arbitraire.
+
+    SÉCURITÉ (règle d'or) : ne lit QUE /etc/passwd — fichier world-readable,
+    présent sur tout Unix, qui ne contient AUCUN mot de passe (ceux-ci vivent
+    dans /etc/shadow, jamais touché). N'écrit rien, ne supprime rien,
+    n'exfiltre rien ; l'extrait renvoyé se limite à la LIGNE signature.
+
+    Différentielle comme les autres sondes : une valeur bénigne (référence)
+    NE doit PAS contenir la signature de /etc/passwd ; si une séquence de
+    traversée la fait apparaître, c'est que l'entrée contrôle réellement le
+    chemin lu côté serveur -> lecture de fichier hors périmètre prouvée.
+
+    Deux encodages selon le transport : en querystring/corps, requests encode
+    la valeur (on envoie des '../' bruts) ; dans un SEGMENT DE CHEMIN, les '/'
+    littéraux seraient normalisés par le client/serveur AVANT le routage (->
+    404), donc on encode les slashs ('..%2f') pour viser les file servers du
+    type '/ftp/:file' qui décodent côté handler."""
+    if param_in == "path":
+        seqs = ["..%2f" * d + "etc%2fpasswd" for d in range(1, 9)]
+        seqs += ["%2e%2e%2f" * d + "etc%2fpasswd" for d in range(1, 9)]
+    else:
+        seqs = ["../" * d + "etc/passwd" for d in range(1, 9)]
+        seqs += ["....//" * d + "etc/passwd" for d in range(1, 9)]  # filtre qui retire '../' une fois
+        seqs += ["/etc/passwd"]                                      # chemin absolu
+
+    # référence : une valeur bénigne ne doit PAS déjà contenir la signature
+    try:
+        base = _send(session, base_url, method, path, param, "zdbaseline.txt", fixed, param_in)
+    except requests.RequestException as e:
+        return "NON TESTABLE", f"Erreur réseau (référence) : {e}", {}
+    if _PASSWD_SIG.search(base.text):
+        return "NON TESTABLE", (
+            "La réponse de référence contient déjà la signature de /etc/passwd : "
+            "impossible de distinguer une vraie traversée (pas de preuve fiable)."
+        ), {}
+
+    tried = []
+    for seq in seqs:
+        try:
+            r = _send(session, base_url, method, path, param, seq, fixed, param_in)
+        except requests.RequestException:
+            continue
+        tried.append(seq)
+        m = _PASSWD_SIG.search(r.text)
+        if m and r.status_code < 500:
+            line = r.text[m.start():r.text.find("\n", m.start()) if "\n" in r.text[m.start():] else m.end()]
+            return "FAILLE CONFIRMÉE", (
+                f"La séquence de traversée {seq!r} fait renvoyer le contenu de "
+                f"/etc/passwd (ligne racine '{line[:60]}…'), absente de la réponse "
+                f"de référence : l'entrée contrôle le chemin lu -> lecture de "
+                f"fichier arbitraire hors du périmètre prévu."
+            ), {"payload": seq, "status": r.status_code, "extrait_ligne": line[:120]}
+
+    return "FAUX POSITIF", (
+        "Aucune séquence de traversée ne fait apparaître /etc/passwd : le chemin "
+        "semble correctement contraint (pas de lecture hors périmètre prouvée)."
+    ), {"sequences_essayees": len(tried)}
+
+
 # Types de faille pour lesquels on sait forger une preuve runtime.
 PROBES = {
     "sqli": probe_sqli,
     "xss": probe_xss,
     "command-injection": probe_command_injection,
+    "path-traversal": probe_path_traversal,
 }
 
 
@@ -433,7 +521,7 @@ class Validator:
             origin = _origin_label(s["suspected_by"])
             self._log(f"\n=== Validation : {method} {path} :: {param} ({vtype}) [origine: {origin}] ===")
             verdict, reasoning, proof = probe(self.session, self.base_url, method, path, param,
-                                              None, s.get("body_kind", "form"))
+                                              None, s.get("param_in", "query"))
             self._record(f"{method} {path} (param={param})", vtype,
                         s["suspected_by"], verdict, reasoning, proof)
 
@@ -488,10 +576,39 @@ def self_test():
 
     print("[self-test] démarrage d'une mini-cible jetable (vulnérable + saine)\n")
 
+    import tempfile
     app = Flask(__name__)
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     conn.execute("CREATE TABLE t (name TEXT)")
     conn.execute("INSERT INTO t VALUES ('alice'), ('bob')")
+
+    # dossier « servi » pour les sondes de traversée : un fichier anodin dedans,
+    # /etc/passwd au-dehors (ce que la traversée doit atteindre).
+    dl_dir = tempfile.mkdtemp(prefix="zd-dl-")
+    with open(os.path.join(dl_dir, "ok.txt"), "w") as fh:
+        fh.write("contenu anodin")
+
+    @app.route("/download")
+    def download():                                       # volontairement troué
+        name = request.args.get("file", "")
+        try:
+            with open(os.path.join(dl_dir, name), "r", errors="replace") as fh:
+                return fh.read()
+        except Exception as e:
+            return str(e), 500
+
+    @app.route("/download_safe")
+    def download_safe():
+        name = os.path.basename(request.args.get("file", ""))   # neutralise '../'
+        try:
+            with open(os.path.join(dl_dir, name), "r", errors="replace") as fh:
+                return fh.read()
+        except Exception as e:
+            return str(e), 404
+
+    @app.route("/echo/<name>")
+    def echo(name):                      # sert à prouver l'injection en CHEMIN
+        return f"segment={name}"
 
     @app.route("/vuln")
     def vuln():
@@ -601,17 +718,32 @@ def self_test():
 
     print("--- sonde SQLi sur /login_json en corps JSON (doit être CONFIRMÉE) ---")
     verdict, reasoning, _ = probe_sqli(session, base_url, "POST", "/login_json", "email",
-                                       body_kind="json")
+                                       param_in="json")
     print(f"  -> {verdict} : {reasoning[:100]}")
     assert verdict == "FAILLE CONFIRMÉE", "une route REST JSON doit être prouvée en JSON"
 
     print("--- même route en FORM (doit ÉCHOUER : prouve que l'encodage compte) ---")
     verdict, _, _ = probe_sqli(session, base_url, "POST", "/login_json", "email",
-                               body_kind="form")
+                               param_in="form")
     print(f"  -> {verdict} (form n'atteint pas req.get_json)")
     assert verdict != "FAILLE CONFIRMÉE", (
         "en form-encodé, le corps JSON reste vide : la preuve ne doit PAS passer, "
         "ce qui justifie le choix d'encodage selon le framework")
+
+    print("--- sonde path-traversal sur /download (doit être CONFIRMÉE) ---")
+    verdict, reasoning, _ = probe_path_traversal(session, base_url, "GET", "/download", "file")
+    print(f"  -> {verdict} : {reasoning[:100]}")
+    assert verdict == "FAILLE CONFIRMÉE", "la traversée ../../etc/passwd doit être prouvée"
+
+    print("--- sonde path-traversal sur /download_safe (doit être FAUX POSITIF) ---")
+    verdict, reasoning, _ = probe_path_traversal(session, base_url, "GET", "/download_safe", "file")
+    print(f"  -> {verdict} : {reasoning[:100]}")
+    assert verdict == "FAUX POSITIF", "basename() contraint le chemin : pas de traversée"
+
+    print("--- plomberie param de CHEMIN : _send(param_in='path') injecte dans le segment ---")
+    r = _send(session, base_url, "GET", "/echo/<name>", "name", "ZDMARKER", param_in="path")
+    print(f"  -> réponse : {r.text[:40]!r}")
+    assert "ZDMARKER" in r.text, "la valeur doit atterrir DANS le segment de chemin"
 
     # route_linker a besoin d'un VRAI fichier source à lire (il ne lit jamais
     # la mémoire du processus) : on écrit sur disque le même code que les

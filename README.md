@@ -340,6 +340,37 @@ compte + JWT), payload toujours-faux : 26 octets (401) — tout en rejetant
 🔴, le bon. *(Le côté B — audit LLM des 63 fichiers `routes/` — se lance avec
 Ollama ; voir plus bas.)*
 
+#### Ce que le run complet (63 fichiers, B réel) a appris
+
+Lancé sur les 63 fichiers `routes/`, **B généralise bien** : il remonte les
+vraies failles cultes (SQLi `login` et `search`, traversées de répertoire
+`keyServer`/`logfileServer`/`quarantineServer`, injection NoSQL `$where`,
+SSTI `eval`, command-injection b2b), avec du bruit (NoSQL étiqueté `sqli`,
+quelques flags ORM). Le run a surtout exposé les limites de **C**, corrigées
+depuis :
+
+| Trou révélé par le run complet | Correctif |
+|---|---|
+| Handler enveloppé `asyncHandler(searchProducts())` → route non mappée (la SQLi `search` n'était jamais testée) | `_handler_ref` récurse à travers l'appel wrapper |
+| Paramètres de **chemin** (`/rest/track-order/:id`, `/ftp/:file`) non attaquables | `candidate_params` produit des candidats `param_in="path"` ; `_send` injecte dans le segment (slashs encodés) |
+| File servers montés en `app.use('/…/:file', …)` non extraits | `use` ajouté à l'extraction Express (middleware sans chemin ignoré) |
+
+**Sonde path-traversal (nouvelle, sûre).** Preuve différentielle non
+destructive : ne lit QUE `/etc/passwd` (world-readable, aucun mot de passe —
+jamais `/etc/shadow`), n'écrit/supprime/exfiltre rien, extrait limité à la
+ligne signature. Prouvée **CONFIRMÉE** sur un endpoint vulnérable contrôlé
+(self-test). Sur Juice Shop, elle teste désormais keyServer/logfile (avant
+inatteignables) et conclut **correctement FAUX POSITIF** : ces endpoints
+bloquent les `/` (`..%2f` → 403, `../` littéral → catch-all SPA), donc la
+traversée naïve ne passe pas. B les flaggait à 100 % ; **C prouve que le
+runtime est mitigé** — exactement le rôle « B propose, C dispose ».
+
+**Limite honnête restante de la sonde SQLi :** sur `search`
+(`WHERE ((name LIKE '%<q>%' …))`), le payload `-- ` casse les parenthèses →
+`SQLITE_ERROR` identique vrai/faux → FAUX POSITIF (faux négatif honnête). La
+technique booléenne simple ne couvre pas encore les points d'injection entre
+parenthèses / dans un `LIKE`. Prochain chantier.
+
 ## Dashboard temps réel
 
 Le dashboard **pilote et affiche** les trois cerveaux depuis une page web,

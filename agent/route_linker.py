@@ -160,7 +160,10 @@ def extract_flask(text, rel):
 # ---------------------------------------------------------------------------
 # Adaptateur Express (Node/JS) — via tree-sitter (langsupport.parse)
 # ---------------------------------------------------------------------------
-EXPRESS_METHODS = {"get", "post", "put", "delete", "patch", "all"}
+# 'use' y figure pour capter les file servers montés en middleware
+# (app.use('/ftp/:file', serveFiles())) : sans lui, des endpoints de
+# traversée de répertoire n'étaient même pas extraits comme routes.
+EXPRESS_METHODS = {"get", "post", "put", "delete", "patch", "all", "use"}
 # req.query.x / req.body.x / req.query["x"] -> candidats à attaquer.
 EXPRESS_PARAM_RE = re.compile(r"req\.(query|body)(?:\.(\w+)|\[['\"](\w+)['\"]\])")
 # req.cookies.x / req.headers.x / req.headers["x-user"] / req.signedCookies.x
@@ -397,8 +400,12 @@ def extract_express(text, rel):
                                 if c.type in ("arrow_function", "function",
                                               "function_expression")]
                     if paths:
-                        http = {"GET", "POST", "PUT", "DELETE", "PATCH"} \
-                            if method == "all" else {method.upper()}
+                        if method == "all":
+                            http = {"GET", "POST", "PUT", "DELETE", "PATCH"}
+                        elif method == "use":
+                            http = {"GET"}     # montage middleware : on cible GET
+                        else:
+                            http = {method.upper()}
                         start = node.start_point[0] + 1
                         end = node.end_point[0] + 1
                         # handler inline -> on lit son corps ici ; sinon c'est
@@ -575,16 +582,46 @@ def concrete_path(route_path, default="1"):
     return CONVERTER_RE.sub(default, route_path)
 
 
+# Noms des paramètres de CHEMIN d'une route (Express :file, Flask <int:id>).
+_PATH_PARAM_RE = re.compile(r":(\w+)|<(?:\w+:)?(\w+)>")
+
+
+def path_param_names(route_path):
+    """Liste ordonnée des paramètres de chemin d'une route (ex: '/ftp/:file'
+    -> ['file'] ; '/tickets/<int:id>' -> ['id'])."""
+    return [a or b for a, b in _PATH_PARAM_RE.findall(route_path)]
+
+
+def path_with_param(route_path, target, value, default="1"):
+    """Chemin concret où le paramètre de chemin `target` reçoit `value` (non
+    ré-encodé : l'appelant choisit l'encodage), les AUTRES params recevant une
+    valeur générique. Sert à injecter dans un segment de chemin (ex: une
+    traversée de répertoire sur '/ftp/:file')."""
+    def repl(m):
+        name = m.group(1) or m.group(2)
+        return value if name == target else default
+    return _PATH_PARAM_RE.sub(repl, route_path)
+
+
 def candidate_params(route):
-    """Noms de paramètres candidats à attaquer pour une route donnée,
-    chacun associé à la méthode HTTP qui le transporte RÉELLEMENT (un
-    request.form n'a de sens qu'avec POST, request.args qu'avec GET)."""
+    """Paramètres candidats à attaquer pour une route, chacun en triplet
+    (méthode, nom, param_in) où param_in dit COMMENT transporter la valeur :
+    'query' (?x=), 'form' / 'json' (corps), 'path' (segment de chemin). Un
+    request.form n'a de sens qu'en POST, request.args qu'en GET ; un corps
+    Express se lit en JSON, un corps Flask en form."""
+    body_kind = "json" if route.framework == "express" else "form"
     out = []
     for src, name in route.params:
         if src == "form" and "POST" in route.methods:
-            out.append(("POST", name))
+            out.append(("POST", name, body_kind))
         elif src in ("args", "values") and "GET" in route.methods:
-            out.append(("GET", name))
+            out.append(("GET", name, "query"))
+    # paramètres de CHEMIN : attaquables quelle que soit la méthode (on prend
+    # GET si dispo, sinon la 1re méthode) — indispensable pour les file servers
+    # du type '/ftp/:file' (traversée de répertoire).
+    method = "GET" if "GET" in route.methods else sorted(route.methods)[0]
+    for name in path_param_names(route.path):
+        out.append((method, name, "path"))
     return out
 
 
@@ -643,7 +680,7 @@ def self_test():
         matches = find_routes_for_finding(login_py, 7, routes)   # ligne du "query = ..."
         assert len(matches) == 1 and matches[0].path == "/login"
         params = candidate_params(matches[0])
-        assert ("POST", "username") in params
+        assert ("POST", "username", "form") in params
         print(f"  [✓] L7 de app.py -> {matches[0].path} ({matches[0].methods}), params={params}")
 
         # 2. trouvaille dans un .html : results.html est rendu par /search.
@@ -651,7 +688,7 @@ def self_test():
         matches = find_routes_for_finding(results_html, 1, routes)
         assert len(matches) == 1 and matches[0].path == "/search"
         params = candidate_params(matches[0])
-        assert ("GET", "q") in params
+        assert ("GET", "q", "query") in params
         print(f"  [✓] L1 de results.html -> {matches[0].path} ({matches[0].methods}), params={params}")
 
         # 3. une ligne hors de toute route ne résout rien (pas de faux lien).
@@ -716,8 +753,9 @@ def self_test():
         assert ("args", "q") in jr["/search"].params
         assert jr["/login"].methods == {"POST"}
         assert ("form", "username") in jr["/login"].params
-        assert ("GET", "q") in candidate_params(jr["/search"])
-        assert ("POST", "username") in candidate_params(jr["/login"])
+        assert ("GET", "q", "query") in candidate_params(jr["/search"])
+        # corps Express -> JSON (pas form)
+        assert ("POST", "username", "json") in candidate_params(jr["/login"])
         print(f"  [✓] Express : 3 routes, params GET/POST corrects "
               f"({sorted(jr)})")
         # identité résolue INDIRECTEMENT via currentUser(req) (comme Flask).
@@ -769,6 +807,25 @@ def self_test():
         assert ("headers", "x-user") in ident and ("cookies", "token") in ident
         print("  [✓] identité : en-têtes standard (Range/Host/Referer) exclus, "
               "x-user et cookie token gardés")
+
+        # file server monté via app.use avec param de CHEMIN (motif Juice Shop
+        # keyServer/logfileServer/ftp) : doit être extrait ET produire un
+        # candidat de type 'path' pour la sonde de traversée.
+        mount_js = (
+            'app.use("/ftp/:file", serveFiles());\n'
+            'app.use(cors());\n'                        # middleware sans chemin -> ignoré
+        )
+        mr = extract_express(mount_js, "server.ts")
+        paths = {r.path for r in mr}
+        assert "/ftp/:file" in paths, paths
+        assert "cors" not in " ".join(paths)            # pas de fausse route
+        ftp = next(r for r in mr if r.path == "/ftp/:file")
+        assert path_param_names("/ftp/:file") == ["file"]
+        assert ("GET", "file", "path") in candidate_params(ftp), candidate_params(ftp)
+        # injection réelle dans le segment, slashs encodés pour viser le handler
+        assert path_with_param("/ftp/:file", "file", "..%2fetc%2fpasswd") == "/ftp/..%2fetc%2fpasswd"
+        print("  [✓] app.use('/ftp/:file') extrait -> candidat param de CHEMIN "
+              "(traversée) ; middleware sans chemin ignoré")
     else:
         print("  [i] tree-sitter absent : adaptateur Express non testé")
 

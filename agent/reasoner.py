@@ -37,8 +37,12 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_SOURCE = os.path.join(BASE_DIR, "..", "target")   # on audite la cible
 DEFAULT_OUT = os.path.join(BASE_DIR, "..", "data", "findings_reasoner.json")
 
-# Extensions de fichiers qu'on sait auditer. On ignore le reste (images, .db...).
-SOURCE_EXTENSIONS = (".py", ".html", ".js")
+# Extensions de fichiers qu'on sait auditer. Dérivées de langsupport (TOUTES
+# les langues que le découpage sait gérer : .py .js .ts .tsx .php .go .java
+# .rb .rs .c .cpp .cs…) + .html pour les templates. Historiquement figées à
+# (.py,.html,.js), ce qui faisait IGNORER en entier une appli TypeScript
+# (0 fichier audité sur Juice Shop, dont les routes sont en .ts).
+SOURCE_EXTENSIONS = tuple(sorted(set(langsupport.EXT_TO_LANG) | {".html"}))
 
 # Taxonomie donnée au modèle : des définitions COURTES l'aident à bien classer.
 #
@@ -658,6 +662,13 @@ def self_test():
           "reasoning": "", "confidence": 0.5}], amb_src, "amb.py", "fake-model")
     assert amb[0].verified is False, "un snippet ambigu ne doit pas être relocalisé"
     print("  [✓] relocalisation par snippet : ligne fausse corrigée, ambiguïté laissée")
+
+    # 3ter. discover_files couvre TOUTES les langues de langsupport, pas
+    #       seulement py/html/js : sinon une appli TypeScript est ignorée en
+    #       entier (0 fichier audité sur Juice Shop, bug réel observé).
+    for ext in (".ts", ".tsx", ".py", ".js", ".go", ".php", ".rb"):
+        assert ext in SOURCE_EXTENSIONS, f"{ext} devrait être auditable"
+    assert langsupport.lang_for_path("x.ts") == "typescript"
 
     # 4. le prompt se REND sans erreur (attrape les accolades mal échappées
     #    dans la f-string : un `{x}` simple au lieu de `{{x}}` planterait en

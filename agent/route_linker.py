@@ -262,11 +262,15 @@ def _handler_ref(args_node, data):
             prop = node.child_by_field_name("property")
             return (base, _node_text(prop, data) if prop else None) if base else None
         if node.type == "call_expression":
-            # un wrapper type utils.asyncHandler(realHandler) : viser l'argument
+            # un wrapper type utils.asyncHandler(realHandler) : viser l'argument.
+            # L'argument interne peut lui-même être un APPEL (ex:
+            # asyncHandler(searchProducts())) -> on récurse aussi sur les
+            # call_expression, sinon on retomberait à tort sur le wrapper
+            # (utils) et la route ne pointerait pas vers le bon fichier handler.
             inner = node.child_by_field_name("arguments")
             if inner is not None:
                 for a in inner.children:
-                    if a.type in ("identifier", "member_expression"):
+                    if a.type in ("identifier", "member_expression", "call_expression"):
                         r = resolve(a, depth + 1)
                         if r:
                             return r
